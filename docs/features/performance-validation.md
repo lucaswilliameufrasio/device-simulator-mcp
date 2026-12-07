@@ -108,9 +108,9 @@ without an MCP client. `ps` CPU-time resolution is coarse; process-group RSS is 
 sum that can double-count shared pages; Simulator resources are excluded. Treat
 this as a follow-up signal, not a universal idle-resource limit or SLA.
 
-### TixNow Android navigation smoke — 2026-10-06
+### Android navigation smoke on the example app — 2026-10-06
 
-On the existing `emulator-5554`, a read-only capture showed the TixNow launcher
+On the existing `emulator-5554`, a read-only capture showed the app's launcher
 icon. Opened the app and observed its Highlights landing screen, which reported
 no highlights available. A single tap on the public Discover tab navigated to
 the search screen and displayed `Unable to load events`; no Retry or search was
@@ -142,13 +142,13 @@ Highlights selection. Thus `visual_change` detects a changed frame but does not
 guarantee all UI components have finished rendering or that network loading has
 completed. No Retry or search was submitted.
 
-### TixNow Android rotation and targeted ADB reconnect — 2026-10-06
+### Android rotation and targeted ADB reconnect on the example app — 2026-10-06
 
 The configured device tools do not expose rotation or transport-fault controls,
 so a reversible, serial-scoped ADB operation was used on `emulator-5554`. Before
 the test, Android reported `accelerometer_rotation=1` and `user_rotation=0`.
 Temporarily disabled auto-rotation and set landscape; the same MCP capture
-reported source dimensions 1920x1080 and rendered TixNow Highlights in
+reported source dimensions 1920x1080 and rendered the app's Highlights in
 landscape. Restored `user_rotation=0` and `accelerometer_rotation=1`; a fresh
 MCP capture confirmed portrait and the settings were re-read as 1/0.
 
@@ -168,9 +168,9 @@ online, portrait, and auto-rotation restored. This validates transport recovery
 for read-only ADB observations and exposes an app-render/recovery limitation; it
 does not prove reconnect behavior for a persistent input transport.
 
-### Cicleta iOS persistent-backend input smoke — 2026-10-06
+### iOS persistent-backend input smoke on the example app — 2026-10-06
 
-The user confirmed Cicleta was running on the sole booted iOS Simulator. A direct
+The user confirmed the example app was running on the sole booted iOS Simulator. A direct
 read-only simulator screenshot showed its login screen. Started the pinned
 `serve-sim@0.1.47` helper and an isolated local MCP process configured for the
 known simulator UDID; MCP status and fresh capture succeeded. One `device_step`
@@ -180,7 +180,7 @@ focused the field (blue outline/caret). No text was entered and no login/create
 account action was tapped. The keyboard was not visible in the resulting frame.
 The MCP-owned test process and only its test helper were stopped; `serve-sim
 --list` confirmed cleanup. Temporary screenshots were removed. This validates a
-real persistent iOS input submission and observed UI response on Cicleta's login
+real persistent iOS input submission and observed UI response on the app's login
 screen, not authentication, business flows, app-render acknowledgement beyond
 the visible focus change, or WebSocket input recovery after helper reconnect.
 
@@ -188,7 +188,7 @@ In a follow-up with the same MCP process, focused the password field, stopped
 only the test-owned helper, observed the expected status failure, then restarted
 the helper on the same loopback port. That MCP process recovered status/capture
 and accepted a subsequent tap without recreating the MCP process. The resulting
-frame unexpectedly showed Cicleta's blank Create account form; no values were
+frame unexpectedly showed the app's blank Create account form; no values were
 entered and its submit button was not used. An initial attempt to navigate back
 used a misaligned coordinate and did not change the page. A fresh accessibility
 query found the enabled `Já tenho conta` control, but its frame did not map to
