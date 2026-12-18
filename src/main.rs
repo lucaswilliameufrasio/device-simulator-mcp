@@ -1,6 +1,7 @@
 mod accessibility;
 mod android_accessibility;
 mod android_grpc;
+mod android_uinput;
 mod cli;
 mod device;
 mod frame_cache;

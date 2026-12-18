@@ -1,6 +1,9 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+#[path = "support/android_input.rs"]
+mod android_input;
+
 struct Client {
     child: std::process::Child,
     input: std::process::ChildStdin,
@@ -291,7 +294,7 @@ fn protocol_cancellation_kills_input_process_and_releases_session() {
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("adb");
     let pid_file = directory.path().join("pid");
-    std::fs::write(&executable, "#!/bin/sh\nif [ \"$1\" = -s ] && [ \"$3\" = get-state ]; then echo device; exit 0; fi\necho $$ > \"$TEST_PID_FILE\"\nexec sleep 30\n").unwrap();
+    std::fs::write(&executable, "#!/bin/sh\nif [ \"$1\" = -s ] && [ \"$3\" = get-state ]; then echo device; exit 0; fi\nif [ \"$5\" = keyevent ]; then exit 0; fi\necho $$ > \"$TEST_PID_FILE\"\nexec sleep 30\n").unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut command = server_command();
     let path = std::env::var("PATH").unwrap_or_default();

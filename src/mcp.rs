@@ -68,6 +68,8 @@ struct DeviceSelectParameters {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct TapParameters {
+    /// Android ADB targets only: hold the contact for 1–10000 milliseconds.
+    hold_ms: Option<u32>,
     #[schemars(description = "Normalized horizontal coordinate from 0 to 1")]
     x: f64,
     #[schemars(description = "Normalized vertical coordinate from 0 to 1")]
@@ -210,6 +212,8 @@ struct StepParameters {
 pub(crate) struct DeviceSimulatorMcp {
     runner: Arc<dyn CommandRunner>,
     session: Arc<session::Session>,
+    touchscreens: Arc<crate::android_uinput::Touchscreens>,
+    android_inputs: Arc<device::AndroidInputs>,
     selection: device::DeviceSelection,
     ios_backends: Arc<tokio::sync::Mutex<HashMap<String, Arc<ios::Backend>>>>,
     android_backends: Arc<tokio::sync::Mutex<HashMap<String, Arc<android_grpc::Backend>>>>,
@@ -223,6 +227,8 @@ impl Default for DeviceSimulatorMcp {
         Self {
             runner: Arc::new(ProcessCommandRunner),
             session: Arc::new(session::Session::default()),
+            touchscreens: Default::default(),
+            android_inputs: Default::default(),
             selection: device::DeviceSelection::default(),
             ios_backends: Default::default(),
             android_backends: Default::default(),
@@ -302,7 +308,7 @@ impl DeviceSimulatorMcp {
     }
 
     #[tool(
-        description = "Show backend capabilities and operation limits without device I/O. This does not probe runtime availability."
+        description = "Show capabilities and limits. Selected Android ADB targets probe input permission and fallback access."
     )]
     async fn device_capabilities(
         &self,
@@ -369,7 +375,7 @@ impl DeviceSimulatorMcp {
                 (Platform::Android, true) => "grpc",
                 (Platform::Android, false) => "adb",
             });
-        success(serde_json::json!({
+        let mut capabilities = serde_json::json!({
             "platform":if matches!(platform,Platform::Ios) {"ios"} else {"android"},
             "backend":backend,
             "target":target.as_ref().map(device::DeviceTarget::kind).unwrap_or("unselected"),
@@ -389,7 +395,32 @@ impl DeviceSimulatorMcp {
             "application_render_acknowledged":false,
             "limits":{"max_actions":16,"max_pending_operations":8,"max_step_timeout_ms":20000,
                 "max_cache_age_ms":5000,"max_image_dimension":4096,"max_ax_elements":200,"max_ax_depth":16},
-        }).to_string())
+        });
+        if let Some(device::DeviceTarget::AndroidAdb { serial, .. }) = &target {
+            use device::AndroidInput;
+            let input = self
+                .android_inputs
+                .resolve(serial, self.runner.as_ref(), true)
+                .await;
+            let available = input.is_ok();
+            capabilities["availability_probed"] = true.into();
+            capabilities["step_input_supported"] = available.into();
+            for control in ["tap", "swipe", "hold"] {
+                capabilities["controls"][control] = available.into();
+            }
+            capabilities["controls"]["text"] = matches!(input, Ok(AndroidInput::Adb)).into();
+            capabilities["limits"]["max_hold_ms"] = if available { 10000 } else { 0 }.into();
+            capabilities["input_backend"] = match input {
+                Ok(AndroidInput::Adb) => "adb",
+                Ok(AndroidInput::Uinput(_)) => "uinput",
+                Err(error) => {
+                    capabilities["input_error"] = error.to_string().into();
+                    "unavailable"
+                }
+            }
+            .into();
+        }
+        success(capabilities.to_string())
     }
 
     #[tool(
@@ -528,7 +559,23 @@ impl DeviceSimulatorMcp {
         };
         self.session
             .execute("tap", physical_input_deadline(&target), async {
-                match self.tap(&target, parameters.x, parameters.y).await {
+                let result = if let Some(ms) = parameters.hold_ms {
+                    let device::DeviceTarget::AndroidAdb { serial, .. } = &target else {
+                        return failure(anyhow::anyhow!("hold_ms requires an Android ADB target"));
+                    };
+                    if !(1..=10000).contains(&ms) {
+                        return failure(anyhow::anyhow!("hold_ms must be between 1 and 10000"));
+                    }
+                    self.clear_target_cache(&target).await;
+                    self.android_action(
+                        serial,
+                        crate::platform::AndroidAction::Hold(parameters.x, parameters.y, ms),
+                    )
+                    .await
+                } else {
+                    self.tap(&target, parameters.x, parameters.y).await
+                };
+                match result {
                     Ok(message) => success(message),
                     Err(error) => failure(error),
                 }
@@ -1013,12 +1060,14 @@ impl DeviceSimulatorMcp {
                 }
             }
             device::DeviceTarget::IosDevice { udid, .. } => self.ios_runner.stop(udid).await,
-            device::DeviceTarget::AndroidAdb { .. } | device::DeviceTarget::AndroidGrpc { .. } => {
-                Ok(
-                    "Android device lifecycle is managed externally; no device was stopped"
-                        .to_owned(),
-                )
+            device::DeviceTarget::AndroidAdb { serial, .. } => {
+                self.touchscreens.stop(serial).await;
+                self.android_inputs.invalidate(serial).await;
+                Ok("Android input session closed; device remains running".to_owned())
             }
+            device::DeviceTarget::AndroidGrpc { .. } => Ok(
+                "Android device lifecycle is managed externally; no device was stopped".to_owned(),
+            ),
         }
     }
 
@@ -1090,6 +1139,29 @@ impl DeviceSimulatorMcp {
         }
     }
 
+    async fn android_action(
+        &self,
+        serial: &str,
+        action: crate::platform::AndroidAction<'_>,
+    ) -> anyhow::Result<String> {
+        let input = self
+            .android_inputs
+            .resolve(serial, self.runner.as_ref(), false)
+            .await?;
+        let result = crate::platform::android_action(
+            serial,
+            input,
+            action,
+            self.runner.as_ref(),
+            &self.touchscreens,
+        )
+        .await;
+        if result.is_err() {
+            self.android_inputs.invalidate(serial).await;
+        }
+        result
+    }
+
     async fn tap(&self, target: &device::DeviceTarget, x: f64, y: f64) -> anyhow::Result<String> {
         self.clear_target_cache(target).await;
         match target {
@@ -1123,7 +1195,8 @@ impl DeviceSimulatorMcp {
                 tap_device(Platform::Ios, udid, x, y, self.runner.as_ref()).await
             }
             device::DeviceTarget::AndroidAdb { serial, .. } => {
-                tap_device(Platform::Android, serial, x, y, self.runner.as_ref()).await
+                self.android_action(serial, crate::platform::AndroidAction::Tap(x, y))
+                    .await
             }
             device::DeviceTarget::AndroidGrpc { .. } => {
                 self.android_backend(target).await?.tap(x, y).await
@@ -1169,7 +1242,8 @@ impl DeviceSimulatorMcp {
                 swipe_device(Platform::Ios, udid, points, self.runner.as_ref()).await
             }
             device::DeviceTarget::AndroidAdb { serial, .. } => {
-                swipe_device(Platform::Android, serial, points, self.runner.as_ref()).await
+                self.android_action(serial, crate::platform::AndroidAction::Swipe(points))
+                    .await
             }
             device::DeviceTarget::AndroidGrpc { .. } => {
                 self.android_backend(target).await?.swipe(points).await
@@ -1210,7 +1284,8 @@ impl DeviceSimulatorMcp {
                 type_on_device(Platform::Ios, udid, text, self.runner.as_ref()).await
             }
             device::DeviceTarget::AndroidAdb { serial, .. } => {
-                type_on_device(Platform::Android, serial, text, self.runner.as_ref()).await
+                self.android_action(serial, crate::platform::AndroidAction::Type(text))
+                    .await
             }
             device::DeviceTarget::AndroidGrpc { .. } => {
                 self.android_backend(target).await?.type_text(text).await
@@ -1254,6 +1329,7 @@ impl DeviceSimulatorMcp {
     }
 
     pub(crate) async fn shutdown(&self) {
+        self.touchscreens.shutdown().await;
         self.ios_runner.shutdown().await;
         let lifecycles = self
             .lifecycles
@@ -1803,6 +1879,7 @@ mod tests {
 
         let result = service
             .device_tap(Parameters(TapParameters {
+                hold_ms: None,
                 x: 0.5,
                 y: 0.5,
                 device_id: Some("android:override-serial".to_owned()),
@@ -1811,10 +1888,14 @@ mod tests {
 
         assert_eq!(result.is_error, Some(false));
         let calls = runner.calls();
-        assert_eq!(calls.len(), 5);
+        assert_eq!(calls.len(), 6);
         assert_eq!(calls[3].1[0..2], ["-s", "override-serial"]);
         assert_eq!(calls[4].1[0..2], ["-s", "override-serial"]);
-        assert_eq!(calls[4].1[3..5], ["input", "tap"]);
+        assert_eq!(calls[3].1[3..], ["input", "keyevent", "0"]);
+        assert_eq!(
+            calls[5].1[1..5],
+            ["override-serial", "shell", "input", "tap"]
+        );
     }
 
     #[tokio::test]
@@ -1940,7 +2021,8 @@ mod tests {
             "android:second-serial"
         );
         let calls = runner.calls();
-        assert_eq!(calls.len(), 5);
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[5].1[1], "override-serial");
         assert_eq!(calls[3].1[0..2], ["-s", "override-serial"]);
         assert_eq!(calls[4].1[0..2], ["-s", "override-serial"]);
     }
@@ -2304,6 +2386,7 @@ mod tests {
             successful_output("Android Emulator is ready"),
             successful_output("waited"),
             successful_output("device"),
+            successful_output(""),
             successful_output("Physical size: 1080x2400"),
             successful_output("tap"),
             successful_output("Physical size: 1080x2400"),
@@ -2324,6 +2407,7 @@ mod tests {
             .await;
         let tap_result = service
             .device_tap(Parameters(TapParameters {
+                hold_ms: None,
                 x: 0.5,
                 y: 0.25,
                 device_id: None,
@@ -2364,7 +2448,7 @@ mod tests {
         assert_eq!(type_result.is_error, Some(false));
         assert_eq!(capture_result.is_error, Some(false));
         assert_eq!(stop_result.is_error, Some(false));
-        assert_eq!(runner.calls().len(), 9);
+        assert_eq!(runner.calls().len(), 10);
         unsafe {
             std::env::remove_var("DEVICE_PLATFORM");
             std::env::remove_var("ANDROID_SERIAL");
@@ -2410,6 +2494,7 @@ mod tests {
             std::env::set_var("ANDROID_SERIAL", "test-android");
         }
         let runner = Arc::new(FakeCommandRunner::with_outputs(vec![
+            successful_output(""),
             successful_output("first"),
             CommandOutput {
                 success: false,
@@ -2442,7 +2527,7 @@ mod tests {
             }))
             .await;
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(runner.calls().len(), 2);
+        assert_eq!(runner.calls().len(), 3);
         let encoded = serde_json::to_string(&result).unwrap();
         assert!(encoded.contains("completed_actions\\\":1"));
         assert!(!encoded.contains("first"));
@@ -2460,6 +2545,7 @@ mod tests {
             std::env::set_var("ANDROID_SERIAL", "test-android");
         }
         let runner = Arc::new(FakeCommandRunner::with_outputs(vec![
+            successful_output(""),
             successful_output("type"),
             successful_bytes(b"png"),
         ]));
@@ -2485,7 +2571,7 @@ mod tests {
             }))
             .await;
         assert_eq!(result.is_error, Some(false));
-        assert_eq!(runner.calls().len(), 2);
+        assert_eq!(runner.calls().len(), 3);
         assert_eq!(result.content.len(), 3);
         unsafe {
             std::env::remove_var("DEVICE_PLATFORM");
@@ -2643,6 +2729,7 @@ mod tests {
         }
         let runner = Arc::new(FakeCommandRunner::with_outputs(vec![
             successful_bytes(&sample_png(0)),
+            successful_output(""),
             successful_output("submitted"),
             successful_bytes(&sample_png(0)),
             successful_bytes(&sample_png(255)),
@@ -2661,7 +2748,7 @@ mod tests {
             }))
             .await;
         assert_eq!(result.is_error, Some(false));
-        assert_eq!(runner.calls().len(), 4);
+        assert_eq!(runner.calls().len(), 5);
         unsafe {
             std::env::remove_var("DEVICE_PLATFORM");
             std::env::remove_var("ANDROID_SERIAL");
@@ -2676,6 +2763,7 @@ mod tests {
             std::env::set_var("ANDROID_SERIAL", "test-android");
         }
         let runner = Arc::new(FakeCommandRunner::with_outputs(vec![
+            successful_output(""),
             successful_output("submitted"),
             successful_bytes(&sample_png(0)),
         ]));
@@ -2699,7 +2787,7 @@ mod tests {
         let encoded = serde_json::to_string(&result).unwrap();
         assert!(encoded.contains("visual_wait_deadline"));
         assert!(encoded.contains("completed_actions\\\":1"));
-        assert_eq!(runner.calls().len(), 2);
+        assert_eq!(runner.calls().len(), 3);
         unsafe {
             std::env::remove_var("DEVICE_PLATFORM");
             std::env::remove_var("ANDROID_SERIAL");
@@ -2878,14 +2966,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_configured_capabilities_without_claiming_readiness_or_device_io() {
+    async fn restricted_android_input_requires_access_and_never_sends_text() {
+        let denied = || CommandOutput {
+            success: false,
+            status: "exit 255".into(),
+            stdout: vec![],
+            stderr: b"SecurityException: INJECT_EVENTS".to_vec(),
+        };
+        for (access, expected) in [
+            (successful_output("arm64-v8a\n"), "uinput"),
+            (successful_output("x86_64"), "uinput"),
+            (successful_output("other"), "unavailable"),
+            (denied(), "unavailable"),
+        ] {
+            let runner = Arc::new(FakeCommandRunner::with_outputs(vec![denied(), access]));
+            let service = DeviceSimulatorMcp {
+                runner: runner.clone(),
+                ..Default::default()
+            };
+            service
+                .selection
+                .set(Some(device::android_adb_target(
+                    "restricted".into(),
+                    "Phone".into(),
+                    "available".into(),
+                )))
+                .await;
+            let result = service
+                .device_capabilities(Parameters(DeviceParameters::default()))
+                .await;
+            let value = serde_json::to_value(result).unwrap();
+            let caps: serde_json::Value =
+                serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(caps["input_backend"], expected);
+            assert_eq!(caps["controls"]["text"], false);
+            assert_eq!(caps["controls"]["tap"], expected == "uinput");
+            if expected == "uinput" {
+                let result = service
+                    .device_type(Parameters(TypeParameters {
+                        text: "sample".into(),
+                        device_id: None,
+                    }))
+                    .await;
+                assert_eq!(result.is_error, Some(true));
+                assert!(
+                    serde_json::to_string(&result)
+                        .unwrap()
+                        .contains("uinput touchscreen")
+                );
+            } else {
+                assert!(caps["input_error"].as_str().unwrap().contains("uinput"));
+            }
+            assert_eq!(runner.calls().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_probed_android_input_capabilities() {
         let _environment_lock = DEVICE_PLATFORM_LOCK.lock().await;
         unsafe {
             std::env::set_var("DEVICE_PLATFORM", "android");
             std::env::set_var("DEVICE_ANDROID_BACKEND", "adb");
             std::env::set_var("ANDROID_SERIAL", "test-android");
         }
-        let runner = Arc::new(FakeCommandRunner::default());
+        let runner = Arc::new(FakeCommandRunner::with_outputs(vec![successful_output("")]));
         let service = DeviceSimulatorMcp {
             runner: runner.clone(),
             ..Default::default()
@@ -2898,14 +3042,19 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(value["backend"], "adb");
-        assert_eq!(value["availability_probed"], false);
+        assert_eq!(value["availability_probed"], true);
+        assert_eq!(value["input_backend"], "adb");
+        assert_eq!(value["controls"]["text"], true);
         assert_eq!(value["controls"]["orientation"], true);
         assert_eq!(value["controls"]["multitouch"], false);
         assert_eq!(value["observations"]["accessibility"], true);
         assert_eq!(value["observations"]["step_accessibility"], false);
         assert_eq!(value["wait_conditions"]["element_present"], false);
         assert_eq!(value["wait_conditions"]["visual_stability"], true);
-        assert!(runner.calls().is_empty());
+        assert_eq!(
+            runner.calls()[0].1,
+            ["-s", "test-android", "shell", "input", "keyevent", "0"]
+        );
         unsafe {
             std::env::remove_var("DEVICE_PLATFORM");
             std::env::remove_var("DEVICE_ANDROID_BACKEND");
@@ -3106,8 +3255,9 @@ mod tests {
         assert_eq!(runner.calls().len(), 1);
         assert_eq!(runner.calls()[0].0, "adb");
         assert_eq!(runner.calls()[0].1[0..3], ["-s", "emulator-5554", "shell"]);
-        assert!(runner.calls()[0].1[5].contains("uiautomator dump --compressed"));
-        assert!(runner.calls()[0].1[5].contains("rm -f"));
+        assert_eq!(runner.calls()[0].1.len(), 4);
+        assert!(runner.calls()[0].1[3].contains("uiautomator dump --compressed"));
+        assert!(runner.calls()[0].1[3].contains("rm -f"));
         unsafe {
             std::env::remove_var("DEVICE_PLATFORM");
             std::env::remove_var("DEVICE_ANDROID_BACKEND");

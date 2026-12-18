@@ -237,10 +237,65 @@ pub(crate) async fn inspect_android_accessibility(
         NEXT_DUMP.fetch_add(1, Ordering::Relaxed)
     );
     let script = format!(
-        "path={remote_path}; trap 'rm -f \"$path\" >/dev/null 2>&1' EXIT HUP INT TERM; uiautomator dump --compressed \"$path\" >/dev/null 2>&1 || exit $?; cat \"$path\""
+        "path={remote_path}; trap 'rm -f \"$path\" >/dev/null 2>&1' EXIT HUP INT TERM; uiautomator dump --compressed \"$path\" >/dev/null && test -s \"$path\" || {{ echo 'uiautomator dump failed or produced no XML' >&2; exit 1; }}; cat \"$path\""
     );
-    let xml = run_adb_bytes(runner, serial, &["shell", "sh", "-c", &script]).await?;
+    let xml = run_adb_bytes(runner, serial, &["shell", &script]).await?;
     crate::android_accessibility::parse(&xml)
+}
+
+pub(crate) enum AndroidAction<'a> {
+    Tap(f64, f64),
+    Hold(f64, f64, u32),
+    Swipe((f64, f64, f64, f64)),
+    Type(&'a str),
+}
+
+pub(crate) async fn android_action(
+    serial: &str,
+    backend: device::AndroidInput,
+    action: AndroidAction<'_>,
+    runner: &dyn CommandRunner,
+    screens: &crate::android_uinput::Touchscreens,
+) -> anyhow::Result<String> {
+    use crate::device::AndroidInput;
+    use AndroidAction::*;
+    match backend {
+        AndroidInput::Adb => match action {
+            Tap(x, y) => tap_device(Platform::Android, serial, x, y, runner).await,
+            Swipe(points) => swipe_device(Platform::Android, serial, points, runner).await,
+            Type(text) => type_on_device(Platform::Android, serial, text, runner).await,
+            Hold(x, y, ms) => {
+                let (x, y) = normalized_pixels(x, y, android_dimensions(runner, serial).await?);
+                run_adb(
+                    runner,
+                    serial,
+                    &["shell", "input", "swipe", &x, &y, &x, &y, &ms.to_string()],
+                )
+                .await
+            }
+        },
+        AndroidInput::Uinput(binary) => {
+            let (x, y, ex, ey, ms) = match action {
+                Type(_) => anyhow::bail!(
+                    "Text input is unavailable on the Android uinput touchscreen backend"
+                ),
+                Tap(x, y) => (x, y, x, y, 80),
+                Hold(x, y, ms) => (x, y, x, y, ms),
+                Swipe((x, y, ex, ey)) => (x, y, ex, ey, 300),
+            };
+            let size = android_dimensions(runner, serial).await?;
+            let (x, y) = axes(x, y, size);
+            let (ex, ey) = axes(ex, ey, size);
+            screens
+                .send(
+                    serial,
+                    binary,
+                    runner,
+                    &format!("touch {x} {y} {ex} {ey} {ms}\n"),
+                )
+                .await
+        }
+    }
 }
 
 pub(crate) async fn tap_device(
@@ -395,10 +450,24 @@ async fn android_dimensions(
 }
 
 fn normalized_pixels(x: f64, y: f64, (width, height): (f64, f64)) -> (String, String) {
-    (
-        (x * (width - 1.0)).round().to_string(),
-        (y * (height - 1.0)).round().to_string(),
-    )
+    (pixel(x, width).to_string(), pixel(y, height).to_string())
+}
+
+fn pixel(value: f64, extent: f64) -> u32 {
+    (value * (extent - 1.0)).round() as u32
+}
+
+fn axes(x: f64, y: f64, (width, height): (f64, f64)) -> (u32, u32) {
+    let scale = |v, extent| pixel(v, extent) * 32767 / (extent as u32 - 1).max(1);
+    (scale(x, width), scale(y, height))
+}
+
+#[test]
+fn axes_are_quantized_to_display_pixels_before_scaling() {
+    assert_eq!(axes(0., 1., (1440., 3200.)), (0, 32767));
+    assert_eq!(axes(1., 0., (1440., 3200.)), (32767, 0));
+    assert_eq!(axes(0.5, 0.25, (4., 5.)), (21844, 8191));
+    assert_eq!(axes(1., 1., (1., 1.)), (0, 0));
 }
 
 pub(crate) async fn run_serve_sim_for_device(
@@ -436,14 +505,14 @@ async fn run_serve_sim_with_device(
         .map(output_text)
 }
 
-fn adb_arguments(serial: &str, arguments: &[&str]) -> Vec<String> {
+pub(crate) fn adb_arguments(serial: &str, arguments: &[&str]) -> Vec<String> {
     let mut result = Vec::with_capacity(arguments.len() + 2);
     result.extend(["-s".to_owned(), serial.to_owned()]);
     result.extend(arguments.iter().map(|argument| (*argument).to_owned()));
     result
 }
 
-async fn run_adb(
+pub(crate) async fn run_adb(
     runner: &dyn CommandRunner,
     serial: &str,
     arguments: &[&str],

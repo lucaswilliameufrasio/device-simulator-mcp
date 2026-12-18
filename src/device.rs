@@ -4,6 +4,81 @@ use std::{path::PathBuf, sync::Arc};
 use crate::{ios_device, platform, process::CommandRunner};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AndroidInput {
+    Adb,
+    Uinput(&'static [u8]),
+}
+
+fn injection_blocked(success: bool, stderr: &[u8]) -> anyhow::Result<bool> {
+    if success {
+        return Ok(false);
+    }
+    let message = String::from_utf8_lossy(stderr);
+    anyhow::ensure!(
+        message.contains("SecurityException") || message.contains("INJECT_EVENTS"),
+        "Android input probe failed; check adb connectivity and authorization"
+    );
+    Ok(true)
+}
+
+#[derive(Default)]
+pub(crate) struct AndroidInputs(
+    tokio::sync::Mutex<std::collections::HashMap<String, AndroidInput>>,
+);
+
+impl AndroidInputs {
+    pub async fn resolve(
+        &self,
+        serial: &str,
+        runner: &dyn CommandRunner,
+        refresh: bool,
+    ) -> anyhow::Result<AndroidInput> {
+        let mut inputs = self.0.lock().await;
+        if !refresh && let Some(input) = inputs.get(serial) {
+            return Ok(*input);
+        }
+        inputs.remove(serial);
+        let input = android_input(serial, runner).await?;
+        inputs.insert(serial.to_owned(), input);
+        Ok(input)
+    }
+
+    pub async fn invalidate(&self, serial: &str) {
+        self.0.lock().await.remove(serial);
+    }
+}
+
+async fn android_input(serial: &str, runner: &dyn CommandRunner) -> anyhow::Result<AndroidInput> {
+    let args = platform::adb_arguments(serial, &["shell", "input", "keyevent", "0"]);
+    let output = runner.run("adb", &args).await?;
+    if !injection_blocked(output.success, &output.stderr)? {
+        return Ok(AndroidInput::Adb);
+    }
+    let check = r#"test -c /dev/uinput && test -w /dev/uinput &&
+        gid=$(stat -c %g /dev/uinput) && id -G | grep -qw "$gid" &&
+        getprop ro.product.cpu.abi"#;
+    let abi = platform::run_adb(runner, serial, &["shell", check]).await
+        .map_err(|_| anyhow::anyhow!("INJECT_EVENTS denied; /dev/uinput must be writable and adb shell must belong to its owning group"))?;
+    match abi.trim() {
+        "arm64-v8a" => Ok(AndroidInput::Uinput(include_bytes!(
+            "../native/uitouch-arm64-v8a"
+        ))),
+        "x86_64" => Ok(AndroidInput::Uinput(include_bytes!(
+            "../native/uitouch-x86_64"
+        ))),
+        _ => anyhow::bail!("INJECT_EVENTS denied; uinput requires arm64-v8a or x86_64"),
+    }
+}
+
+#[test]
+fn only_permission_denials_select_the_uinput_probe() {
+    assert!(!injection_blocked(true, b"").unwrap());
+    assert!(injection_blocked(false, b"java.lang.SecurityException").unwrap());
+    assert!(injection_blocked(false, b"requires INJECT_EVENTS").unwrap());
+    assert!(injection_blocked(false, b"device offline").is_err());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SelectionSource {
     Override,
     Instance,
