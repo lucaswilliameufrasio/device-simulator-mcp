@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-18
+
+- Fix Android inspection by sending the complete dump script to the device shell and reporting empty dumps.
+- Probe Android input access and use a persistent uinput touchscreen when shell injection is denied. Expose text availability and optional `device_tap.hold_ms`.
+
 ## [0.3.0] - 2026-10-22
 
 ### Bug Fixes
