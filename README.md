@@ -318,7 +318,7 @@ Physical use still requires a paired device and an active development profile.
 ### Persistent iOS backend (opt-in)
 
 The default `cli` backend retains CLI interactions, using pinned
-`serve-sim@0.1.47`. `device_start` reuses a running helper or starts an owned
+`serve-sim@0.1.50`. `device_start` reuses a running helper or starts an owned
 foreground helper that is stopped on explicit stop or graceful MCP shutdown.
 It uses the resolved Simulator target; without a selection, the legacy
 configuration requires an explicit `IOS_SIMULATOR_UDID`.
@@ -332,7 +332,7 @@ For input without a new Node/npm process per action, provision the pinned
 server once in another terminal:
 
 ```bash
-npx --yes serve-sim@0.1.47 --no-preview --quiet --port 3100 SIMULATOR_UDID
+npx --yes serve-sim@0.1.50 --no-preview --quiet --port 3100 SIMULATOR_UDID
 ```
 
 Configure the MCP environment:

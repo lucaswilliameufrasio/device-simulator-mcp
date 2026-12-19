@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.1] - 2026-12-19
+
+- Restore Apple Silicon release builds with cargo-dist 0.34.0 and an explicit macOS 26 runner.
+- Refresh Rust dependencies, serve-sim, Android NDK helpers, GitHub Actions and documentation tooling.
+- Bundle documentation fonts locally and update the SVG selector parser.
+
 ## [0.4.0] - 2026-12-18
 
 - Fix Android inspection by sending the complete dump script to the device shell and reporting empty dumps.

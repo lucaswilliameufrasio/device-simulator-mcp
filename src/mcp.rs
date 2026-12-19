@@ -3731,7 +3731,7 @@ mod tests {
                 "npx".to_owned(),
                 vec![
                     "--yes".to_owned(),
-                    "serve-sim@0.1.47".to_owned(),
+                    "serve-sim@0.1.50".to_owned(),
                     "repair-input".to_owned(),
                     "--device".to_owned(),
                     "11111111-1111-4111-8111-111111111111".to_owned()
