@@ -1,4 +1,8 @@
 ---
+import "@fontsource-variable/space-grotesk/index.css";
+import "@fontsource/ibm-plex-mono/latin-400.css";
+import "@fontsource/ibm-plex-mono/latin-500.css";
+import "@fontsource/ibm-plex-mono/latin-600.css";
 import "../styles/global.css";
 
 const title = "Device Simulator MCP | Give your agent a real screen";
@@ -13,12 +17,6 @@ const description =
     <meta name="description" content={description} />
     <meta name="theme-color" content="#111417" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
-    <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
     <title>{title}</title>
   </head>
   <body class="bg-graphite text-paper antialiased">
@@ -174,7 +172,7 @@ device-simulator-mcp install-mcp --client opencode --apply</code></pre>
 </html>
 
 <style>
-  :global(body) { margin: 0; font-family: "Space Grotesk", ui-sans-serif, system-ui, sans-serif; }
+  :global(body) { margin: 0; font-family: "Space Grotesk Variable", ui-sans-serif, system-ui, sans-serif; }
   :global(a) { text-decoration: none; }
   .trace-row { display: grid; grid-template-columns: 1.5rem minmax(0, 1fr); gap: 0 0.75rem; }
   .trace-row span:nth-child(3), .trace-row b { grid-column: 2; }

@@ -1,4 +1,4 @@
-//! Opt-in serve-sim 0.1.47 transport. The backend is externally provisioned;
+//! Opt-in serve-sim 0.1.50 transport. The backend is externally provisioned;
 //! we own only our sockets and never stop another client's server.
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(crate) const SERVE_SIM_PACKAGE: &str = "serve-sim@0.1.47";
+pub(crate) const SERVE_SIM_PACKAGE: &str = "serve-sim@0.1.50";
 
 pub(crate) fn command(arguments: Vec<String>) -> anyhow::Result<(String, Vec<String>)> {
     if let Ok(binary) = std::env::var("SERVE_SIM_BINARY") {
@@ -143,7 +143,7 @@ impl Config {
             } else {
                 "request failed"
             };
-            anyhow::anyhow!("serve-sim {reason}; start serve-sim@0.1.47 for the configured simulator or select cli backend")
+            anyhow::anyhow!("serve-sim {reason}; start {SERVE_SIM_PACKAGE} for the configured simulator or select cli backend")
         })?;
         anyhow::ensure!(
             response.status().is_success(),

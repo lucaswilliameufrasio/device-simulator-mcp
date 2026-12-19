@@ -43,10 +43,10 @@ touchscreen and the shell removes the executable on exit.
 
 ## Rebuild and test
 
-From the repository root with Android NDK r29 (29.0.14206865) on Linux:
+From the repository root with Android NDK r30 (30.0.16248370) on Linux:
 
 ```sh
-ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/29.0.14206865" bash scripts/build-uitouch.sh
+ANDROID_NDK_HOME="$HOME/Android/Sdk/ndk/30.0.16248370" bash scripts/build-uitouch.sh
 git diff --exit-code -- native/uitouch-arm64-v8a native/uitouch-x86_64
 cargo build --locked
 ```

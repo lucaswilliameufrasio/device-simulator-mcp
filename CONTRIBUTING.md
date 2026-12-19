@@ -5,6 +5,13 @@
 Use Rust and Node versions declared by the project. Initialize new Rust
 dependencies with `cargo add` and keep `Cargo.lock` committed.
 
+Use `mise install` and `mise exec --` for the pinned build tools. After
+editing `dist-workspace.toml`, run `mise exec -- dist generate-ci`, then
+`mise exec -- dist generate-ci --check` and `mise exec -- actionlint`.
+Inspect `mise exec -- dist plan --output-format=json` before tagging:
+`ci.github.artifacts_matrix.include` must pair `aarch64-apple-darwin`
+with `macos-26`. The release workflow reads the matrix at runtime.
+
 Run the complete local checks before opening a pull request:
 
 ```bash
