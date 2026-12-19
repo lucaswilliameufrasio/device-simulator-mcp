@@ -81,10 +81,20 @@ impl ManagedProcess {
         stdout: Stdio,
         stderr: Stdio,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_streams(command, arguments, Stdio::null(), stdout, stderr)
+    }
+
+    pub fn spawn_with_streams(
+        command: &str,
+        arguments: &[String],
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> anyhow::Result<Self> {
         let mut builder = Command::new(command);
         builder
             .args(arguments)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(stdout)
             .stderr(stderr)
             .kill_on_drop(true);

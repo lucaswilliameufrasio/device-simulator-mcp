@@ -158,8 +158,8 @@ unsupported rather than converting it to sequential gestures.
 
 ## Faster agent loops
 
-Use `device_capabilities` to discover configured backend support and limits
-without device I/O. The response explicitly does not probe runtime availability;
+Use `device_capabilities` to discover configured backend support and limits.
+On selected Android ADB targets this probes [input access](docs/features/android-uinput-input.md);
 use status/start for readiness. Capability output does not include endpoints or
 credentials, and Android gRPC is marked experimental.
 
