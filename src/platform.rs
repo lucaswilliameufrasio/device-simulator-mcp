@@ -250,16 +250,95 @@ pub(crate) enum AndroidAction<'a> {
     Type(&'a str),
 }
 
+/// What a dimmed display did to a submitted uinput gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DimmedDisplay {
+    /// The gesture was sent while dimmed; it may only have restored brightness.
+    GestureUncertain,
+    /// A neutral touch restored brightness before the gesture was sent.
+    WokenFirst,
+}
+
+impl DimmedDisplay {
+    pub(crate) fn annotate(self, report: &mut serde_json::Value) {
+        report["display_was_dimmed"] = true.into();
+        report["display_woken_first"] = (self == Self::WokenFirst).into();
+        if self == Self::GestureUncertain {
+            report["warning"] = "the display was dimmed; this gesture may only have restored brightness without reaching the app. Observe the screen before deciding to repeat it, or set wake_if_dimmed=true".into();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Submission {
+    message: String,
+    pub(crate) dimmed: Option<DimmedDisplay>,
+}
+
+impl From<String> for Submission {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            dimmed: None,
+        }
+    }
+}
+
+impl Submission {
+    pub(crate) fn into_text(self) -> String {
+        match self.dimmed {
+            None => self.message,
+            Some(dimmed) => {
+                let mut report = serde_json::json!({"message": self.message});
+                dimmed.annotate(&mut report);
+                report.to_string()
+            }
+        }
+    }
+}
+
+/// The first power request belongs to the default display. Unknown output and
+/// failed queries count as not dimmed so that the check never blocks input.
+async fn android_display_dimmed(runner: &dyn CommandRunner, serial: &str) -> bool {
+    let script = "dumpsys display | grep -o 'mPowerRequest=policy=[A-Z]*'";
+    run_adb(runner, serial, &["shell", script])
+        .await
+        .is_ok_and(|output| {
+            output.lines().next().map(str::trim) == Some("mPowerRequest=policy=DIM")
+        })
+}
+
+/// Touches the top edge (status bar) and waits until the display is bright.
+async fn wake_dimmed_display(
+    serial: &str,
+    binary: &[u8],
+    runner: &dyn CommandRunner,
+    screens: &crate::android_uinput::Touchscreens,
+) -> anyhow::Result<()> {
+    screens
+        .send(serial, binary, runner, "touch 16384 150 16384 150 40\n")
+        .await?;
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if !android_display_dimmed(runner, serial).await {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the display stayed dimmed after a wake touch; the gesture was not submitted")
+}
+
 pub(crate) async fn android_action(
     serial: &str,
     backend: device::AndroidInput,
     action: AndroidAction<'_>,
+    wake_if_dimmed: bool,
     runner: &dyn CommandRunner,
     screens: &crate::android_uinput::Touchscreens,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Submission> {
     use crate::device::AndroidInput;
     use AndroidAction::*;
-    match backend {
+    let mut dimmed = None;
+    let message = match backend {
         AndroidInput::Adb => match action {
             Tap(x, y) => tap_device(Platform::Android, serial, x, y, runner).await,
             Swipe(points) => swipe_device(Platform::Android, serial, points, runner).await,
@@ -283,9 +362,19 @@ pub(crate) async fn android_action(
                 Hold(x, y, ms) => (x, y, x, y, ms),
                 Swipe((x, y, ex, ey)) => (x, y, ex, ey, 300),
             };
-            let size = android_dimensions(runner, serial).await?;
+            let (size, is_dimmed) = tokio::join!(
+                android_dimensions(runner, serial),
+                android_display_dimmed(runner, serial)
+            );
+            let size = size?;
             let (x, y) = axes(x, y, size);
             let (ex, ey) = axes(ex, ey, size);
+            if is_dimmed && wake_if_dimmed {
+                wake_dimmed_display(serial, binary, runner, screens).await?;
+                dimmed = Some(DimmedDisplay::WokenFirst);
+            } else if is_dimmed {
+                dimmed = Some(DimmedDisplay::GestureUncertain);
+            }
             screens
                 .send(
                     serial,
@@ -295,7 +384,8 @@ pub(crate) async fn android_action(
                 )
                 .await
         }
-    }
+    }?;
+    Ok(Submission { message, dimmed })
 }
 
 pub(crate) async fn tap_device(

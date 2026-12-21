@@ -4,6 +4,10 @@ use std::process::{Command, Stdio};
 #[path = "support/android_input.rs"]
 mod android_input;
 
+#[cfg(unix)]
+#[path = "support/android_dim.rs"]
+mod android_dim;
+
 struct Client {
     child: std::process::Child,
     input: std::process::ChildStdin,

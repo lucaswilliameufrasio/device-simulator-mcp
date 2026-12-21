@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.2] - 2026-12-21
+
+- Report `display_was_dimmed` when an Android uinput gesture is sent to a dimmed display, where HyperOS uses the first touch only to restore brightness. `device_step` stops before the remaining actions.
+- Add optional `wake_if_dimmed` to `device_tap`, `device_swipe` and `device_step` to restore brightness before the gesture.
+
 ## [0.4.1] - 2026-12-19
 
 - Restore Apple Silicon release builds with cargo-dist 0.34.0 and an explicit macOS 26 runner.
