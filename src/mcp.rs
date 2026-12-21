@@ -6,8 +6,9 @@ use crate::{
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::platform::{
-    Orientation, Platform, configured_platform, inspect_android_accessibility, rotate_device,
-    start_device, status_device, tap_device, type_on_device,
+    DimmedDisplay, Orientation, Platform, Submission, configured_platform,
+    inspect_android_accessibility, rotate_device, start_device, status_device, tap_device,
+    type_on_device,
 };
 #[cfg(test)]
 use crate::{
@@ -74,6 +75,10 @@ struct TapParameters {
     x: f64,
     #[schemars(description = "Normalized vertical coordinate from 0 to 1")]
     y: f64,
+    /// Android uinput input only: if the display is dimmed, first touch the
+    /// status bar to restore brightness. Default false: only report it.
+    #[serde(default)]
+    wake_if_dimmed: bool,
     /// Optional stable ID from device_list; overrides the instance target.
     device_id: Option<String>,
 }
@@ -88,6 +93,10 @@ struct SwipeParameters {
     x2: f64,
     #[schemars(description = "Normalized ending vertical coordinate")]
     y2: f64,
+    /// Android uinput input only: if the display is dimmed, first touch the
+    /// status bar to restore brightness. Default false: only report it.
+    #[serde(default)]
+    wake_if_dimmed: bool,
     /// Optional stable ID from device_list; overrides the instance target.
     device_id: Option<String>,
 }
@@ -204,6 +213,10 @@ struct StepParameters {
     accessibility: bool,
     /// Optional filters/limits for accessibility output; requires accessibility=true.
     accessibility_options: Option<accessibility::Options>,
+    /// Android uinput input only: if the display is dimmed, first touch the
+    /// status bar to restore brightness. Default false: only report it.
+    #[serde(default)]
+    wake_if_dimmed: bool,
     /// Optional stable ID from device_list; overrides the instance target for this whole step.
     device_id: Option<String>,
 }
@@ -557,6 +570,9 @@ impl DeviceSimulatorMcp {
             Ok(target) => target,
             Err(error) => return failure(error),
         };
+        if let Err(error) = validate_wake(&target, parameters.wake_if_dimmed) {
+            return failure(error);
+        }
         self.session
             .execute("tap", physical_input_deadline(&target), async {
                 let result = if let Some(ms) = parameters.hold_ms {
@@ -570,13 +586,20 @@ impl DeviceSimulatorMcp {
                     self.android_action(
                         serial,
                         crate::platform::AndroidAction::Hold(parameters.x, parameters.y, ms),
+                        parameters.wake_if_dimmed,
                     )
                     .await
                 } else {
-                    self.tap(&target, parameters.x, parameters.y).await
+                    self.tap(
+                        &target,
+                        parameters.x,
+                        parameters.y,
+                        parameters.wake_if_dimmed,
+                    )
+                    .await
                 };
                 match result {
-                    Ok(message) => success(message),
+                    Ok(submission) => success(submission.into_text()),
                     Err(error) => failure(error),
                 }
             })
@@ -598,10 +621,13 @@ impl DeviceSimulatorMcp {
             Ok(target) => target,
             Err(error) => return failure(error),
         };
+        if let Err(error) = validate_wake(&target, parameters.wake_if_dimmed) {
+            return failure(error);
+        }
         self.session
             .execute("swipe", physical_input_deadline(&target), async {
                 match self.swipe(&target, parameters).await {
-                    Ok(message) => success(message),
+                    Ok(submission) => success(submission.into_text()),
                     Err(error) => failure(error),
                 }
             })
@@ -744,6 +770,9 @@ impl DeviceSimulatorMcp {
             Ok(target) => target,
             Err(error) => return failure(error),
         };
+        if let Err(error) = validate_wake(&target, parameters.wake_if_dimmed) {
+            return failure(error);
+        }
         let platform = target.platform();
         let physical_target = target.ios_device_configuration();
         if physical_target.is_some_and(|(_, wda_url)| wda_url.is_none())
@@ -817,6 +846,7 @@ impl DeviceSimulatorMcp {
         let deadline = tokio::time::Instant::now() + duration;
         self.session.execute("step", duration + Duration::from_millis(50), async {
             let mut completed = 0;
+            let mut dimmed = None;
             if let Some((udid, None)) = physical_target
                 && (!parameters.actions.is_empty()
                     || parameters.accessibility
@@ -839,19 +869,29 @@ impl DeviceSimulatorMcp {
                     _ => return step_failure(0, "wait_baseline", false),
                 }
             } else { None };
-            for action in &parameters.actions {
+            for (index, action) in parameters.actions.iter().enumerate() {
                 let result = tokio::time::timeout_at(deadline, async {
                     match action {
-                        Action::Tap { x, y } => self.tap(&target, *x, *y).await,
+                        Action::Tap { x, y } => self.tap(&target, *x, *y, parameters.wake_if_dimmed).await,
                         Action::Swipe { x1, y1, x2, y2 } => self.swipe(&target,
-                            SwipeParameters { x1: *x1, y1: *y1, x2: *x2, y2: *y2, device_id: None }).await,
-                        Action::Type { text } => self.type_text(&target, text).await,
+                            SwipeParameters { x1: *x1, y1: *y1, x2: *x2, y2: *y2,
+                                wake_if_dimmed: parameters.wake_if_dimmed, device_id: None }).await,
+                        Action::Type { text } => self.type_text(&target, text).await.map(Into::into),
                     }
                 }).await;
                 match result {
-                    Ok(Ok(_)) => completed += 1,
-                    Ok(Err(_)) => return step_failure(completed, "action", true),
-                    Err(_) => return step_failure(completed, "deadline", true),
+                    Ok(Ok(submission)) => {
+                        dimmed = dimmed.or(submission.dimmed);
+                        // Later actions would assume a screen this gesture may not have reached.
+                        if submission.dimmed == Some(DimmedDisplay::GestureUncertain)
+                            && index + 1 < parameters.actions.len()
+                        {
+                            return dimmed_step_failure(completed, "display_dimmed", true, submission.dimmed);
+                        }
+                        completed += 1;
+                    }
+                    Ok(Err(_)) => return dimmed_step_failure(completed, "action", true, dimmed),
+                    Err(_) => return dimmed_step_failure(completed, "deadline", true, dimmed),
                 }
             }
             let mut observation_stage = "observation";
@@ -884,20 +924,24 @@ impl DeviceSimulatorMcp {
             }).await;
             match observation {
                 Ok(Ok(mut content)) => {
-                    content.insert(0, ContentBlock::text(serde_json::json!({
+                    let mut report = serde_json::json!({
                         "completed_actions": completed, "input_confirmation": "backend_submission_only",
                         "observation_source": if capture_requested && visual_wait_requested {
                             "visual_wait_sample"
                         } else if parameters.accessibility { "accessibility" } else { "requested_observation" },
-                    }).to_string()));
+                    });
+                    if let Some(dimmed) = dimmed {
+                        dimmed.annotate(&mut report);
+                    }
+                    content.insert(0, ContentBlock::text(report.to_string()));
                     CallToolResult::success(content)
                 }
-                Ok(Err(_)) => step_failure(completed, observation_stage, false),
-                Err(_) => step_failure(completed, match observation_stage {
+                Ok(Err(_)) => dimmed_step_failure(completed, observation_stage, false, dimmed),
+                Err(_) => dimmed_step_failure(completed, match observation_stage {
                     "visual_wait" => "visual_wait_deadline",
                     "element_wait" => "element_wait_deadline",
                     _ => "observation_deadline",
-                }, false),
+                }, false, dimmed),
             }
         }).await
     }
@@ -929,7 +973,7 @@ impl DeviceSimulatorMcp {
 }
 
 #[rmcp::tool_handler(
-    instructions = "Prefer device_step for already-known sequential actions with one final capture. Xcode-only physical iPhone control instead requires standalone input/inspect tools; its file transfers cannot guarantee the step deadline. Do not batch actions depending on unseen UI. Use device_multitouch only for a verified screen and the experimental authenticated Android gRPC backend; its contacts are simultaneous, not sequential. PNG fresh screenshots remain the default; choose JPEG/max_dimension for smaller observations, or latest_frame with persistent iOS when unknown source age is acceptable. Use device_rotate for explicit orientation changes. Never automatically retry an uncertain input. Simulator/Android persistent backends require provisioned local services. Physical iPhone XCTest requires signing and trust; iproxy is optional."
+    instructions = "Prefer device_step for already-known sequential actions with one final capture. Xcode-only physical iPhone control instead requires standalone input/inspect tools; its file transfers cannot guarantee the step deadline. Do not batch actions depending on unseen UI. Use device_multitouch only for a verified screen and the experimental authenticated Android gRPC backend; its contacts are simultaneous, not sequential. PNG fresh screenshots remain the default; choose JPEG/max_dimension for smaller observations, or latest_frame with persistent iOS when unknown source age is acceptable. Use device_rotate for explicit orientation changes. When a result has display_was_dimmed=true without display_woken_first, observe before repeating the gesture; wake_if_dimmed=true restores brightness first on Android uinput input. Never automatically retry an uncertain input. Simulator/Android persistent backends require provisioned local services. Physical iPhone XCTest requires signing and trust; iproxy is optional."
 )]
 impl rmcp::ServerHandler for DeviceSimulatorMcp {
     async fn call_tool(
@@ -1143,7 +1187,8 @@ impl DeviceSimulatorMcp {
         &self,
         serial: &str,
         action: crate::platform::AndroidAction<'_>,
-    ) -> anyhow::Result<String> {
+        wake_if_dimmed: bool,
+    ) -> anyhow::Result<Submission> {
         let input = self
             .android_inputs
             .resolve(serial, self.runner.as_ref(), false)
@@ -1152,6 +1197,7 @@ impl DeviceSimulatorMcp {
             serial,
             input,
             action,
+            wake_if_dimmed,
             self.runner.as_ref(),
             &self.touchscreens,
         )
@@ -1162,9 +1208,15 @@ impl DeviceSimulatorMcp {
         result
     }
 
-    async fn tap(&self, target: &device::DeviceTarget, x: f64, y: f64) -> anyhow::Result<String> {
+    async fn tap(
+        &self,
+        target: &device::DeviceTarget,
+        x: f64,
+        y: f64,
+        wake_if_dimmed: bool,
+    ) -> anyhow::Result<Submission> {
         self.clear_target_cache(target).await;
-        match target {
+        let message = match target {
             device::DeviceTarget::IosDevice {
                 udid,
                 wda_url: Some(wda_url),
@@ -1195,23 +1247,30 @@ impl DeviceSimulatorMcp {
                 tap_device(Platform::Ios, udid, x, y, self.runner.as_ref()).await
             }
             device::DeviceTarget::AndroidAdb { serial, .. } => {
-                self.android_action(serial, crate::platform::AndroidAction::Tap(x, y))
-                    .await
+                return self
+                    .android_action(
+                        serial,
+                        crate::platform::AndroidAction::Tap(x, y),
+                        wake_if_dimmed,
+                    )
+                    .await;
             }
             device::DeviceTarget::AndroidGrpc { .. } => {
                 self.android_backend(target).await?.tap(x, y).await
             }
-        }
+        }?;
+        Ok(message.into())
     }
 
     async fn swipe(
         &self,
         target: &device::DeviceTarget,
         points: SwipeParameters,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<Submission> {
         self.clear_target_cache(target).await;
+        let wake_if_dimmed = points.wake_if_dimmed;
         let points = (points.x1, points.y1, points.x2, points.y2);
-        match target {
+        let message = match target {
             device::DeviceTarget::IosDevice {
                 udid,
                 wda_url: Some(wda_url),
@@ -1242,13 +1301,19 @@ impl DeviceSimulatorMcp {
                 swipe_device(Platform::Ios, udid, points, self.runner.as_ref()).await
             }
             device::DeviceTarget::AndroidAdb { serial, .. } => {
-                self.android_action(serial, crate::platform::AndroidAction::Swipe(points))
-                    .await
+                return self
+                    .android_action(
+                        serial,
+                        crate::platform::AndroidAction::Swipe(points),
+                        wake_if_dimmed,
+                    )
+                    .await;
             }
             device::DeviceTarget::AndroidGrpc { .. } => {
                 self.android_backend(target).await?.swipe(points).await
             }
-        }
+        }?;
+        Ok(message.into())
     }
 
     async fn type_text(&self, target: &device::DeviceTarget, text: &str) -> anyhow::Result<String> {
@@ -1283,10 +1348,10 @@ impl DeviceSimulatorMcp {
                     .await?;
                 type_on_device(Platform::Ios, udid, text, self.runner.as_ref()).await
             }
-            device::DeviceTarget::AndroidAdb { serial, .. } => {
-                self.android_action(serial, crate::platform::AndroidAction::Type(text))
-                    .await
-            }
+            device::DeviceTarget::AndroidAdb { serial, .. } => self
+                .android_action(serial, crate::platform::AndroidAction::Type(text), false)
+                .await
+                .map(Submission::into_text),
             device::DeviceTarget::AndroidGrpc { .. } => {
                 self.android_backend(target).await?.type_text(text).await
             }
@@ -1591,16 +1656,34 @@ fn validate_step(parameters: &StepParameters) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_wake(target: &device::DeviceTarget, wake_if_dimmed: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !wake_if_dimmed || matches!(target, device::DeviceTarget::AndroidAdb { .. }),
+        "wake_if_dimmed requires an Android ADB target; no input was submitted"
+    );
+    Ok(())
+}
+
 fn step_failure(completed: usize, stage: &str, uncertain: bool) -> CallToolResult {
-    failure(anyhow::anyhow!(
-        serde_json::json!({
-            "completed_actions": completed, "failure_stage": stage,
-            "current_action_may_have_applied": uncertain,
-            "automatic_retry": false,
-            "message": "step stopped; previously submitted actions were not rolled back",
-        })
-        .to_string()
-    ))
+    dimmed_step_failure(completed, stage, uncertain, None)
+}
+
+fn dimmed_step_failure(
+    completed: usize,
+    stage: &str,
+    uncertain: bool,
+    dimmed: Option<DimmedDisplay>,
+) -> CallToolResult {
+    let mut report = serde_json::json!({
+        "completed_actions": completed, "failure_stage": stage,
+        "current_action_may_have_applied": uncertain,
+        "automatic_retry": false,
+        "message": "step stopped; previously submitted actions were not rolled back",
+    });
+    if let Some(dimmed) = dimmed {
+        dimmed.annotate(&mut report);
+    }
+    failure(anyhow::anyhow!(report.to_string()))
 }
 
 fn compact_accessibility(value: serde_json::Value) -> String {
@@ -1880,6 +1963,7 @@ mod tests {
         let result = service
             .device_tap(Parameters(TapParameters {
                 hold_ms: None,
+                wake_if_dimmed: false,
                 x: 0.5,
                 y: 0.5,
                 device_id: Some("android:override-serial".to_owned()),
@@ -2296,6 +2380,7 @@ mod tests {
             successful_output("end"),
         ]);
         let parameters = super::SwipeParameters {
+            wake_if_dimmed: false,
             x1: 0.1,
             y1: 0.2,
             x2: 0.8,
@@ -2408,6 +2493,7 @@ mod tests {
         let tap_result = service
             .device_tap(Parameters(TapParameters {
                 hold_ms: None,
+                wake_if_dimmed: false,
                 x: 0.5,
                 y: 0.25,
                 device_id: None,
@@ -2415,6 +2501,7 @@ mod tests {
             .await;
         let swipe_result = service
             .device_swipe(Parameters(SwipeParameters {
+                wake_if_dimmed: false,
                 x1: 0.1,
                 y1: 0.2,
                 x2: 0.8,
@@ -2959,6 +3046,35 @@ mod tests {
             .device_inspect(Parameters(InspectParameters {
                 max_elements: Some(0),
                 ..Default::default()
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(runner.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wake_if_dimmed_is_rejected_before_input_outside_android_adb() {
+        let runner = Arc::new(FakeCommandRunner::default());
+        let service = DeviceSimulatorMcp {
+            runner: runner.clone(),
+            ..Default::default()
+        };
+        service
+            .selection
+            .set(Some(device::DeviceTarget::IosSimulator {
+                udid: "11111111-1111-4111-8111-111111111111".into(),
+                name: "Simulator".into(),
+                availability: "available".into(),
+                backend: device::IosSimulatorBackend::Cli,
+            }))
+            .await;
+        let result = service
+            .device_tap(Parameters(TapParameters {
+                hold_ms: None,
+                wake_if_dimmed: true,
+                x: 0.5,
+                y: 0.5,
+                device_id: None,
             }))
             .await;
         assert_eq!(result.is_error, Some(true));

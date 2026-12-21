@@ -41,6 +41,30 @@ helper per serial reads `touch X Y END_X END_Y MS` lines on stdin. It sends
 `device_stop` or server shutdown closes stdin; the helper destroys the
 touchscreen and the shell removes the executable on exit.
 
+## Dimmed displays
+
+HyperOS dims an idle display, even while charging with "stay awake" on. The
+first touch then only restores brightness and never reaches the app. Before
+each uinput gesture the server reads the default display's policy from
+`dumpsys display`. If it is `DIM`, there are two behaviors:
+
+- **Default: report.** The gesture is sent once and the result becomes JSON
+  with `display_was_dimmed: true`, `display_woken_first: false` and a
+  `warning`. Observe the screen before deciding to repeat the gesture.
+  `device_step` stops with `failure_stage: "display_dimmed"` if more actions
+  remain, because they would assume a screen the gesture may not have reached.
+- **`wake_if_dimmed: true`** on `device_tap`, `device_swipe` or `device_step`.
+  The server first touches the top edge (status bar), waits for the display to
+  leave `DIM`, then sends the gesture and reports `display_woken_first: true`.
+  If the display stays dimmed, the call fails without sending the gesture.
+  A device that delivers touches while dimmed also delivers this extra one,
+  which a full-screen app could receive.
+
+Bright displays keep the plain text result. An unreadable policy counts as
+not dimmed. The check applies only to `input_backend: "uinput"`; with
+`input_backend: "adb"` the option has no effect, and targets other than
+Android ADB reject it.
+
 ## Rebuild and test
 
 From the repository root with Android NDK r30 (30.0.16248370) on Linux:
