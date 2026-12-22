@@ -365,7 +365,7 @@ impl RunningSession {
             Link::Local(local_port)
         } else {
             let link = Link::Usb(udid.to_owned());
-            ensure_runner_port_is_free(&link).await?;
+            claim_runner_port(&link).await?;
             link
         };
         let log_path = project.path().join("xcodebuild.log");
@@ -498,15 +498,26 @@ async fn read_line_bounded(
     }
 }
 
-/// The runner serves one client. A busy port belongs to another MCP process:
-/// starting anyway would replace its runner in the middle of an operation.
-async fn ensure_runner_port_is_free(link: &Link) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while link.connect().await?.is_some() {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "another session is already controlling this iPhone; call device_stop there, or close the DeviceRunner test app on the phone"
-        );
+/// The runner serves one client at a time. One that answers has lost its
+/// controller and can be closed. One that accepts without answering is busy:
+/// starting anyway would replace another process's runner mid-operation.
+async fn claim_runner_port(link: &Link) -> anyhow::Result<()> {
+    let in_use = "another session is already controlling this iPhone; call device_stop there, or close the DeviceRunner test app on the phone";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Probe one connection at a time: abandoned ones fill the runner's queue,
+    // and a full queue looks like a closed port.
+    while let Some(stream) = link.connect().await? {
+        anyhow::ensure!(Instant::now() < deadline, in_use);
+        let stream = Mutex::new(stream);
+        let request = |command| request_on_stream(&stream, "claim".to_owned(), command, Map::new());
+        match timeout(Duration::from_secs(3), request("health")).await {
+            Err(_) => anyhow::bail!(in_use),
+            Ok(Ok(_)) => {
+                let _ = timeout(Duration::from_secs(2), request("shutdown")).await;
+            }
+            // The runner is already closing.
+            Ok(Err(_)) => {}
+        }
         tokio::time::sleep(RUNNER_POLL_INTERVAL).await;
     }
     Ok(())
@@ -968,6 +979,34 @@ mod tests {
                 .unwrap_err()
                 .is::<Rejected>()
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_busy_runner_and_closes_an_abandoned_one() {
+        let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link = Link::Local(busy.local_addr().unwrap().port());
+        let error = claim_runner_port(&link).await.unwrap_err();
+        assert!(error.to_string().contains("another session"));
+
+        let abandoned = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link = Link::Local(abandoned.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            let (stream, _) = abandoned.accept().await.unwrap();
+            let mut stream: RunnerStream = Box::new(stream);
+            for expected in ["health", "shutdown"] {
+                let request = read_line_bounded(&mut stream, 1024).await.unwrap();
+                let request: Value = serde_json::from_slice(&request).unwrap();
+                assert_eq!(request["command"], expected);
+                stream
+                    .write_all(
+                        b"{\"protocol_version\":1,\"request_id\":\"claim\",\"ok\":true,\"result\":{}}\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        claim_runner_port(&link).await.unwrap();
+        server.await.unwrap();
     }
 
     #[test]

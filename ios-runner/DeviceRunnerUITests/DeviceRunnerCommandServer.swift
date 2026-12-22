@@ -202,6 +202,20 @@ struct DeviceRunnerCommandServer {
             throw socketError("socket")
         }
 
+        // The previous session's connection may still be in TIME_WAIT, which
+        // would keep the port busy for about 30 seconds.
+        var reuseAddress: Int32 = 1
+        guard setsockopt(
+            listener,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            &reuseAddress,
+            socklen_t(MemoryLayout<Int32>.size)
+        ) == 0 else {
+            close(listener)
+            throw socketError("setsockopt")
+        }
+
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
@@ -275,7 +289,9 @@ struct DeviceRunnerCommandServer {
             shouldStop: &shouldStop
         )
         if let issue = takeIssues().first {
-            throw RunnerError.commandFailed(String(issue.prefix(500)))
+            // Later lines dump the accessibility tree of the app.
+            let reason = issue.prefix { !$0.isNewline }.prefix(300)
+            throw CommandFailure(description: String(reason) + systemAlertNote())
         }
         return result
     }
@@ -374,6 +390,10 @@ struct DeviceRunnerCommandServer {
         bundleIdentifier: String,
         maximumElements: Int
     ) throws -> [String: Any] {
+        // System alerts belong to SpringBoard and cover the app, whose own tree
+        // looks unchanged. List them first so that nobody taps blindly.
+        let alert = bundleIdentifier == springboardBundleIdentifier ? nil : systemAlert()
+
         // One snapshot covers the whole tree. Asking XCUIElement for each
         // attribute would query the app again every time.
         let root = try XCUIApplication(bundleIdentifier: bundleIdentifier).snapshot()
@@ -381,6 +401,9 @@ struct DeviceRunnerCommandServer {
         var elements = [[String: Any]]()
         var wasTruncated = false
         var pending = Array(root.children.reversed())
+        if let alert {
+            pending.append(alert)
+        }
 
         while let element = pending.popLast() {
             pending.append(contentsOf: element.children.reversed())
@@ -396,7 +419,7 @@ struct DeviceRunnerCommandServer {
             }
             let frame = element.frame
             var item: [String: Any] = [
-                "role": roleName(element.elementType),
+                "role": element === alert ? "systemAlert" : roleName(element.elementType),
                 "enabled": element.isEnabled,
                 "visible": !frame.isEmpty && frame.intersects(screen),
                 "frame": dictionary(frame)
@@ -420,6 +443,22 @@ struct DeviceRunnerCommandServer {
             "truncated": wasTruncated,
             "application_frame": dictionary(screen)
         ]
+    }
+
+    private func systemAlert() -> XCUIElementSnapshot? {
+        let alert = XCUIApplication(bundleIdentifier: springboardBundleIdentifier)
+            .alerts.firstMatch
+        guard alert.exists else {
+            return nil
+        }
+        return try? alert.snapshot()
+    }
+
+    private func systemAlertNote() -> String {
+        guard let alert = systemAlert() else {
+            return ""
+        }
+        return " (a system alert covers the screen: \(alert.label.prefix(100)))"
     }
 
     // A null or infinite frame is not valid JSON.
@@ -544,5 +583,8 @@ private enum RunnerError: Error {
     case invalidAccessibilityLimit
     case invalidCoordinates
     case unknownCommand
-    case commandFailed(String)
+}
+
+private struct CommandFailure: Error, CustomStringConvertible {
+    let description: String
 }

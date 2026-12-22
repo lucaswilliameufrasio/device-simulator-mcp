@@ -903,7 +903,7 @@ impl DeviceSimulatorMcp {
                         }
                         completed += 1;
                     }
-                    Ok(Err(_)) => return dimmed_step_failure(completed, "action", true, dimmed),
+                    Ok(Err(error)) => return action_failure(completed, dimmed, &error),
                     Err(_) => return dimmed_step_failure(completed, "deadline", true, dimmed),
                 }
             }
@@ -1681,12 +1681,33 @@ fn step_failure(completed: usize, stage: &str, uncertain: bool) -> CallToolResul
     dimmed_step_failure(completed, stage, uncertain, None)
 }
 
+/// Standalone tools already report this error; a step must not hide it.
+fn action_failure(
+    completed: usize,
+    dimmed: Option<DimmedDisplay>,
+    error: &anyhow::Error,
+) -> CallToolResult {
+    let mut report = step_report(completed, "action", true, dimmed);
+    report["reason"] = error.to_string().into();
+    failure(anyhow::anyhow!(report.to_string()))
+}
+
 fn dimmed_step_failure(
     completed: usize,
     stage: &str,
     uncertain: bool,
     dimmed: Option<DimmedDisplay>,
 ) -> CallToolResult {
+    let report = step_report(completed, stage, uncertain, dimmed);
+    failure(anyhow::anyhow!(report.to_string()))
+}
+
+fn step_report(
+    completed: usize,
+    stage: &str,
+    uncertain: bool,
+    dimmed: Option<DimmedDisplay>,
+) -> serde_json::Value {
     let mut report = serde_json::json!({
         "completed_actions": completed, "failure_stage": stage,
         "current_action_may_have_applied": uncertain,
@@ -1696,7 +1717,7 @@ fn dimmed_step_failure(
     if let Some(dimmed) = dimmed {
         dimmed.annotate(&mut report);
     }
-    failure(anyhow::anyhow!(report.to_string()))
+    report
 }
 
 fn compact_accessibility(value: serde_json::Value) -> String {

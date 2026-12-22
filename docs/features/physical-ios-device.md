@@ -84,8 +84,9 @@ steps for Personal Teams described elsewhere in this document.
 - **USB by default.** The server speaks to macOS `usbmuxd` directly (list
   devices, connect to a port), as `iproxy` does, without that dependency. It
   only accepts a cabled connection. `iproxy` and `xcode` remain explicit choices.
-- **One controller.** If the runner port already answers before a start, another
-  process owns it and the start is refused, instead of replacing its runner.
+- **One controller.** Before a start, a runner that accepts a connection without
+  answering is busy with another process, so the start is refused. One that
+  answers has lost its controller and is closed first.
 - **Honest results.** XCTest reports failed input as test issues. The runner now
   returns them as command errors. Such a rejection keeps the session; transport
   failures still discard it.
@@ -93,6 +94,9 @@ steps for Personal Teams described elsewhere in this document.
   element. Roles have names. Containers without identifier, label or value are
   skipped. `visible` now means the frame intersects the app frame; it does not
   prove that nothing covers the element.
+- **System alerts** belong to SpringBoard, so the app tree looks unchanged while
+  one covers it. Inspection lists the alert first with role `systemAlert` and
+  its buttons; rejected commands name it. Nothing answers alerts automatically.
 - Profiles that cannot be decoded or have no device list (App Store ones) are
   ignored. Previously, one of them blocked local signing.
 
