@@ -17,7 +17,7 @@ pub(crate) struct Cli {
 pub(crate) enum CliCommand {
     /// Register this MCP server in an AI client's configuration.
     InstallMcp(InstallMcpArgs),
-    /// Prepare an Xcode project for Personal Team signing on an iPhone.
+    /// Sign the iPhone runner once so that device_start works without setup.
     PrepareIosRunner(PrepareIosRunnerArgs),
 }
 
@@ -45,6 +45,7 @@ pub(crate) enum DevicePlatform {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum IosRunnerTransport {
+    Usb,
     Xcode,
     Iproxy,
 }
@@ -67,6 +68,7 @@ impl DevicePlatform {
 impl IosRunnerTransport {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Usb => "usb",
             Self::Xcode => "xcode",
             Self::Iproxy => "iproxy",
         }
@@ -119,12 +121,20 @@ pub(crate) struct InstallMcpArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct PrepareIosRunnerArgs {
-    /// Apple Developer Team ID shown for the Personal Team in Xcode.
+    /// Apple Developer Team ID. Omit it to list the teams and iPhones on this Mac.
     #[arg(long)]
-    pub(crate) team_id: String,
+    pub(crate) team_id: Option<String>,
 
-    /// Persistent output directory for the Xcode signing project.
-    #[arg(long)]
+    /// Connected iPhone (name or UDID). Builds, signs and checks the runner now.
+    #[arg(long, requires = "team_id", conflicts_with = "output_dir")]
+    pub(crate) device: Option<String>,
+
+    /// Let Xcode contact Apple to create profiles and register this iPhone.
+    #[arg(long, requires = "device")]
+    pub(crate) allow_provisioning_updates: bool,
+
+    /// Only write an Xcode signing project to this directory, without building.
+    #[arg(long, requires = "team_id")]
     pub(crate) output_dir: Option<PathBuf>,
 }
 
@@ -210,6 +220,23 @@ mod tests {
     }
 
     #[test]
+    fn preparing_an_iphone_requires_a_team_and_keeps_provisioning_opt_in() {
+        let parse = |arguments: &[&str]| {
+            let base = ["device-simulator-mcp", "prepare-ios-runner"];
+            Cli::try_parse_from(base.iter().chain(arguments))
+        };
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--device", "Phone"]).is_err());
+        assert!(parse(&["--team-id", "ABCDEFGHIJ", "--allow-provisioning-updates"]).is_err());
+        let parsed = parse(&["--team-id", "ABCDEFGHIJ", "--device", "Phone"]).unwrap();
+        let CliCommand::PrepareIosRunner(arguments) = parsed.command else {
+            panic!("expected prepare-ios-runner command");
+        };
+        assert_eq!(arguments.device.as_deref(), Some("Phone"));
+        assert!(!arguments.allow_provisioning_updates);
+    }
+
+    #[test]
     fn parses_personal_team_runner_preparation_arguments() {
         let parsed = Cli::try_parse_from([
             "device-simulator-mcp",
@@ -224,7 +251,7 @@ mod tests {
         let CliCommand::PrepareIosRunner(arguments) = parsed.command else {
             panic!("expected prepare-ios-runner command");
         };
-        assert_eq!(arguments.team_id, "ABCDEFGHIJ");
+        assert_eq!(arguments.team_id.as_deref(), Some("ABCDEFGHIJ"));
         assert_eq!(
             arguments.output_dir,
             Some(PathBuf::from("./prepared-runner"))

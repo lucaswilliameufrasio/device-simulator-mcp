@@ -28,7 +28,7 @@ async fn main() -> anyhow::Result<()> {
         match cli.command {
             cli::CliCommand::InstallMcp(arguments) => install_mcp::run(arguments)?,
             cli::CliCommand::PrepareIosRunner(arguments) => {
-                ios_runner::prepare::run(arguments)?;
+                ios_runner::prepare::run(arguments).await?;
             }
         }
         return Ok(());

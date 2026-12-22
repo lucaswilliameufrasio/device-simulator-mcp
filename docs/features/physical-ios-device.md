@@ -64,6 +64,42 @@ iOS Simulators.
   route when it is explicitly configured; otherwise use the project-owned
   XCTest runner.
 
+## One-time signing and built-in USB (2026-12-21)
+
+This supersedes the default transport, the per-start build and the manual Xcode
+steps for Personal Teams described elsewhere in this document.
+
+- **Build once.** `build-for-testing` signs the runner; `device_start` only runs
+  `test-without-building` on the kept products. Starting therefore needs no
+  keychain or team ID and works over SSH. The key is the runner source hash plus
+  the Xcode build version, so MCP upgrades reuse the build. Before reuse, both
+  embedded profiles must match the team, the device and the current date. A lock
+  per team serializes builds, and only finished builds are reused.
+- **Team selection.** `IOS_DEVICE_TEAM_ID` wins. Otherwise the server uses the
+  team the operator already prepared for that iPhone. It never picks a team on
+  its own: with none or several, it fails and names the command.
+- **`prepare-ios-runner --team-id T --device D`** builds, starts and stops the
+  runner once, so keychain and trust prompts happen in front of the operator.
+  Contacting Apple still needs `--allow-provisioning-updates`.
+- **USB by default.** The server speaks to macOS `usbmuxd` directly (list
+  devices, connect to a port), as `iproxy` does, without that dependency. It
+  only accepts a cabled connection. `iproxy` and `xcode` remain explicit choices.
+- **One controller.** Before a start, a runner that accepts a connection without
+  answering is busy with another process, so the start is refused. One that
+  answers has lost its controller and is closed first.
+- **Honest results.** XCTest reports failed input as test issues. The runner now
+  returns them as command errors. Such a rejection keeps the session; transport
+  failures still discard it.
+- **Accessibility** uses one XCTest snapshot instead of several queries per
+  element. Roles have names. Containers without identifier, label or value are
+  skipped. `visible` now means the frame intersects the app frame; it does not
+  prove that nothing covers the element.
+- **System alerts** belong to SpringBoard, so the app tree looks unchanged while
+  one covers it. Inspection lists the alert first with role `systemAlert` and
+  its buttons; rejected commands name it. Nothing answers alerts automatically.
+- Profiles that cannot be decoded or have no device list (App Store ones) are
+  ignored. Previously, one of them blocked local signing.
+
 ## Lifecycle and failure behavior
 
 ### Optional transport (2026-10-21)
@@ -145,3 +181,12 @@ completion and never resubmit the action.
   failed with `No Account for Team`; the local Xcode-managed-profile path avoids
   that setup issue. The runner now explicitly requests automatic Xcode signing
   while omitting provisioning-update and device-registration flags.
+- On 2026-12-22, the one-time signing and built-in USB flow was validated on an
+  iPhone 14 with iOS 27.2.1 and a Personal Team. Preparation ran in a desktop
+  session; every start below ran over SSH without a team ID or keychain access.
+  Start took 4 to 9 seconds, tap and typing about 0.5 seconds, a 71-element
+  inspection 0.3 seconds. The run also covered `device_step` with input and
+  accessibility, swipe, `keep_app_state`, a refused second session, a real
+  system alert, stop and immediate restart. The `xcode` transport passed start,
+  inspection, tap and typing at about 1.1 seconds per command. A wireless
+  session and profile renewal after seven days were not tested.

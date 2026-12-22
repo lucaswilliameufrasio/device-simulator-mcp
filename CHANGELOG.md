@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-22
+
+Physical iPhone control:
+
+- Sign the runner once with `prepare-ios-runner --team-id T --device D` and reuse that build. Later starts need no team ID, keychain or open Xcode, even over SSH. Without arguments, the command lists teams, connected iPhones and what to run.
+- **Changed default:** connect through the USB service built into macOS, without `iproxy`; input and accessibility now work in `device_step`. Set `IOS_RUNNER_TRANSPORT=xcode` to keep the previous cable-free file exchange.
+- **Changed output:** inspection uses one snapshot, names roles (`button` instead of a raw type), skips anonymous containers, and `visible` means inside the app frame.
+- List system alerts that cover the app first in `device_inspect`, with role `systemAlert`.
+- Return an error when XCTest rejects input, such as typing without a focused field, and include the reason in `device_step`.
+- Add `keep_app_state` to `device_start` to open an app without relaunching it.
+- Refuse a second session on a busy iPhone, and report a locked iPhone immediately.
+- Fix local signing being blocked by unrelated App Store profiles, and restarts failing while the runner port was still held.
+- Stop Xcode from collecting device diagnostics when the runner fails.
+
 ## [0.4.2] - 2026-12-21
 
 - Report `display_was_dimmed` when an Android uinput gesture is sent to a dimmed display, where HyperOS uses the first touch only to restore brightness. `device_step` stops before the remaining actions.

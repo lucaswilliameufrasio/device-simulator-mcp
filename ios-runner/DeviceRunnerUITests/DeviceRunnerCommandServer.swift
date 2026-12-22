@@ -10,6 +10,7 @@ private let springboardBundleIdentifier = "com.apple.springboard"
 
 struct DeviceRunnerCommandServer {
     let port: UInt16
+    let takeIssues: () -> [String]
 
     func runFiles(mailbox: String) throws {
         let documents = try FileManager.default.url(
@@ -201,6 +202,20 @@ struct DeviceRunnerCommandServer {
             throw socketError("socket")
         }
 
+        // The previous session's connection may still be in TIME_WAIT, which
+        // would keep the port busy for about 30 seconds.
+        var reuseAddress: Int32 = 1
+        guard setsockopt(
+            listener,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            &reuseAddress,
+            socklen_t(MemoryLayout<Int32>.size)
+        ) == 0 else {
+            close(listener)
+            throw socketError("setsockopt")
+        }
+
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
@@ -266,6 +281,27 @@ struct DeviceRunnerCommandServer {
         activeBundleIdentifier: inout String,
         shouldStop: inout Bool
     ) throws -> [String: Any] {
+        _ = takeIssues()
+        let result = try perform(
+            command: command,
+            fields: fields,
+            activeBundleIdentifier: &activeBundleIdentifier,
+            shouldStop: &shouldStop
+        )
+        if let issue = takeIssues().first {
+            // Later lines dump the accessibility tree of the app.
+            let reason = issue.prefix { !$0.isNewline }.prefix(300)
+            throw CommandFailure(description: String(reason) + systemAlertNote())
+        }
+        return result
+    }
+
+    private func perform(
+        command: String,
+        fields: [String: Any],
+        activeBundleIdentifier: inout String,
+        shouldStop: inout Bool
+    ) throws -> [String: Any] {
         switch command {
         case "health":
             return ["state": "ready"]
@@ -277,6 +313,15 @@ struct DeviceRunnerCommandServer {
             }
             activeBundleIdentifier = bundleIdentifier
             XCUIApplication(bundleIdentifier: bundleIdentifier).launch()
+            return ["bundle_identifier": bundleIdentifier]
+        case "activate":
+            guard let bundleIdentifier = fields["bundle_identifier"] as? String,
+                  !bundleIdentifier.isEmpty,
+                  bundleIdentifier.count <= 255 else {
+                throw RunnerError.invalidBundleIdentifier
+            }
+            activeBundleIdentifier = bundleIdentifier
+            XCUIApplication(bundleIdentifier: bundleIdentifier).activate()
             return ["bundle_identifier": bundleIdentifier]
         case "tap":
             let coordinate = try coordinate(fields, bundleIdentifier: activeBundleIdentifier)
@@ -345,27 +390,40 @@ struct DeviceRunnerCommandServer {
         bundleIdentifier: String,
         maximumElements: Int
     ) throws -> [String: Any] {
-        let application = XCUIApplication(bundleIdentifier: bundleIdentifier)
-        let query = application.descendants(matching: .any)
-        let elementCount = query.count
-        let wasTruncated = elementCount > maximumElements
-        var elements = [[String: Any]]()
+        // System alerts belong to SpringBoard and cover the app, whose own tree
+        // looks unchanged. List them first so that nobody taps blindly.
+        let alert = bundleIdentifier == springboardBundleIdentifier ? nil : systemAlert()
 
-        for index in 0..<min(elementCount, maximumElements) {
-            let element = query.element(boundBy: index)
+        // One snapshot covers the whole tree. Asking XCUIElement for each
+        // attribute would query the app again every time.
+        let root = try XCUIApplication(bundleIdentifier: bundleIdentifier).snapshot()
+        let screen = root.frame
+        var elements = [[String: Any]]()
+        var wasTruncated = false
+        var pending = Array(root.children.reversed())
+        if let alert {
+            pending.append(alert)
+        }
+
+        while let element = pending.popLast() {
+            pending.append(contentsOf: element.children.reversed())
+            let value = element.value.map { String(describing: $0) } ?? ""
+            if element.elementType == .other,
+               element.identifier.isEmpty, element.label.isEmpty, value.isEmpty {
+                // Anonymous containers would use up the limit without helping.
+                continue
+            }
+            if elements.count == maximumElements {
+                wasTruncated = true
+                break
+            }
             let frame = element.frame
             var item: [String: Any] = [
-                "role": String(describing: element.elementType),
+                "role": element === alert ? "systemAlert" : roleName(element.elementType),
                 "enabled": element.isEnabled,
-                "visible": element.isHittable,
-                "frame": [
-                    "x": frame.origin.x,
-                    "y": frame.origin.y,
-                    "width": frame.size.width,
-                    "height": frame.size.height
-                ]
+                "visible": !frame.isEmpty && frame.intersects(screen),
+                "frame": dictionary(frame)
             ]
-
             if !element.identifier.isEmpty {
                 item["identifier"] = element.identifier
             }
@@ -374,23 +432,93 @@ struct DeviceRunnerCommandServer {
             }
             if element.elementType == .secureTextField {
                 item["password"] = true
-            } else if let value = element.value {
-                item["value"] = String(describing: value)
+            } else if element.value != nil {
+                item["value"] = value
             }
             elements.append(item)
         }
 
-        let frame = application.frame
         return [
             "elements": elements,
             "truncated": wasTruncated,
-            "application_frame": [
-                "x": frame.origin.x,
-                "y": frame.origin.y,
-                "width": frame.size.width,
-                "height": frame.size.height
-            ]
+            "application_frame": dictionary(screen)
         ]
+    }
+
+    private func systemAlert() -> XCUIElementSnapshot? {
+        let alert = XCUIApplication(bundleIdentifier: springboardBundleIdentifier)
+            .alerts.firstMatch
+        guard alert.exists else {
+            return nil
+        }
+        return try? alert.snapshot()
+    }
+
+    private func systemAlertNote() -> String {
+        guard let alert = systemAlert() else {
+            return ""
+        }
+        return " (a system alert covers the screen: \(alert.label.prefix(100)))"
+    }
+
+    // A null or infinite frame is not valid JSON.
+    private func dictionary(_ frame: CGRect) -> [String: Any] {
+        func finite(_ value: CGFloat) -> Double {
+            value.isFinite ? Double(value) : 0
+        }
+        return [
+            "x": finite(frame.origin.x),
+            "y": finite(frame.origin.y),
+            "width": finite(frame.size.width),
+            "height": finite(frame.size.height)
+        ]
+    }
+
+    private func roleName(_ type: XCUIElement.ElementType) -> String {
+        switch type {
+        case .other: return "other"
+        case .application: return "application"
+        case .window: return "window"
+        case .alert: return "alert"
+        case .sheet: return "sheet"
+        case .button: return "button"
+        case .radioButton: return "radioButton"
+        case .checkBox: return "checkBox"
+        case .key: return "key"
+        case .keyboard: return "keyboard"
+        case .navigationBar: return "navigationBar"
+        case .tabBar: return "tabBar"
+        case .tab: return "tab"
+        case .toolbar: return "toolbar"
+        case .statusBar: return "statusBar"
+        case .table: return "table"
+        case .cell: return "cell"
+        case .collectionView: return "collectionView"
+        case .scrollView: return "scrollView"
+        case .scrollBar: return "scrollBar"
+        case .slider: return "slider"
+        case .switch: return "switch"
+        case .toggle: return "toggle"
+        case .picker: return "picker"
+        case .pickerWheel: return "pickerWheel"
+        case .segmentedControl: return "segmentedControl"
+        case .pageIndicator: return "pageIndicator"
+        case .progressIndicator: return "progressIndicator"
+        case .activityIndicator: return "activityIndicator"
+        case .image: return "image"
+        case .icon: return "icon"
+        case .link: return "link"
+        case .menu: return "menu"
+        case .menuItem: return "menuItem"
+        case .searchField: return "searchField"
+        case .staticText: return "staticText"
+        case .textField: return "textField"
+        case .secureTextField: return "secureTextField"
+        case .textView: return "textView"
+        case .webView: return "webView"
+        case .map: return "map"
+        default: return "type\(type.rawValue)"
+        }
     }
 
     private func response(
@@ -455,4 +583,8 @@ private enum RunnerError: Error {
     case invalidAccessibilityLimit
     case invalidCoordinates
     case unknownCommand
+}
+
+private struct CommandFailure: Error, CustomStringConvertible {
+    let description: String
 }

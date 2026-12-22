@@ -77,8 +77,29 @@ pub(super) fn validate_local_signing_profiles(
 
 fn missing_profile_error(target: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "no valid local provisioning profile was found for the {target}; set IOS_RUNNER_SIGNING_MODE=local, run `device-simulator-mcp prepare-ios-runner --team-id <TEAM_ID>`, open its project in Xcode, select the connected iPhone, and choose Product > Build For > Testing (do not choose Product > Test)"
+        "no valid local provisioning profile was found for the {target}; run `device-simulator-mcp prepare-ios-runner` once in a terminal on the Mac"
     )
+}
+
+/// Whether one embedded profile still signs `bundle_identifier` for the device.
+pub(super) fn file_allows(
+    path: &Path,
+    team_identifier: &str,
+    device_udid: &str,
+    bundle_identifier: &str,
+    current_time: SystemTime,
+) -> bool {
+    path.is_file()
+        && decode_profile(path).is_ok_and(|profile| {
+            matching_profile(
+                &profile,
+                team_identifier,
+                device_udid,
+                bundle_identifier,
+                current_time,
+            )
+            .is_some()
+        })
 }
 
 fn read_profiles(profile_directories: &[PathBuf]) -> anyhow::Result<Vec<ProvisioningProfile>> {
@@ -102,8 +123,11 @@ fn read_profiles(profile_directories: &[PathBuf]) -> anyhow::Result<Vec<Provisio
             if !file_type.is_file() || !is_profile_file(&directory_entry.path()) {
                 continue;
             }
-            let profile = decode_profile(&directory_entry.path())?;
-            profiles.push(profile);
+            // Distribution profiles have no device list and stale files may not
+            // decode. Neither can sign the runner, so they must not block it.
+            if let Ok(profile) = decode_profile(&directory_entry.path()) {
+                profiles.push(profile);
+            }
         }
     }
     Ok(profiles)
@@ -374,6 +398,18 @@ mod tests {
                 UNIX_EPOCH + Duration::from_secs(2_000),
             )
             .is_none()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn skips_files_that_cannot_sign_the_runner() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("broken.mobileprovision"), "broken").unwrap();
+        assert!(
+            read_profiles(&[directory.path().to_path_buf()])
+                .unwrap()
+                .is_empty()
         );
     }
 

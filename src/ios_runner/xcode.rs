@@ -2,7 +2,6 @@
 use std::sync::atomic::AtomicBool;
 
 use super::*;
-use crate::process::{CommandRunner, ProcessCommandRunner};
 
 pub(super) struct XcodeSession {
     project: TempDir,
@@ -36,7 +35,7 @@ impl XcodeSession {
         team_id: &str,
         bundle_identifier: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let project = write_runner_project(team_id)?;
+        let project = tempfile::tempdir()?;
         let mailbox = project
             .path()
             .file_name()
@@ -64,56 +63,27 @@ impl XcodeSession {
         )
     }
 
-    pub(super) async fn start(&self) -> anyhow::Result<()> {
-        let variables = format!(
-            "<EnvironmentVariables><EnvironmentVariable key=\"DEVICE_RUNNER_MAILBOX\" value=\"{}\" isEnabled=\"YES\"/></EnvironmentVariables>",
-            self.mailbox
-        );
-        let scheme = include_str!(
-            "../../ios-runner/DeviceRunner.xcodeproj/xcshareddata/xcschemes/DeviceRunner.xcscheme"
-        )
-        .replace(
-            "shouldUseLaunchSchemeArgsEnv=\"YES\"",
-            "shouldUseLaunchSchemeArgsEnv=\"NO\"",
-        )
-        .replace("</TestAction>", &format!("{variables}</TestAction>"));
-        tokio::fs::write(
-            self.project
-                .path()
-                .join("DeviceRunner.xcodeproj/xcshareddata/xcschemes/DeviceRunner.xcscheme"),
-            scheme,
-        )
-        .await?;
-        let allow_provisioning_updates = if self.simulator {
-            false
+    pub(super) async fn start(&self, test_run: &Path) -> anyhow::Result<()> {
+        let platform = if self.simulator {
+            "iOS Simulator"
         } else {
-            configure_physical_signing(self.project.path(), &self.team_id, &self.udid)?
+            "iOS"
         };
-        let mut arguments = xcodebuild_arguments(
-            self.project.path(),
-            &self.project.path().join("derived"),
+        // xcodebuild hands TEST_RUNNER_ variables to the test without the prefix.
+        let mut arguments = vec![
+            format!("TEST_RUNNER_DEVICE_RUNNER_MAILBOX={}", self.mailbox),
+            "xcodebuild".to_owned(),
+        ];
+        arguments.extend(test_arguments(
+            test_run,
             &self.project.path().join("runner.xcresult"),
-            &self.udid,
-            &self.team_id,
-            allow_provisioning_updates,
-        );
-        for argument in &mut arguments {
-            if argument.starts_with("-only-testing:") {
-                *argument =
-                    "-only-testing:DeviceRunnerUITests/DeviceRunnerUITests/testFileCommandServer"
-                        .to_owned();
-            }
-            if self.simulator && argument == &format!("platform=iOS,id={}", self.udid) {
-                *argument = format!("platform=iOS Simulator,id={}", self.udid);
-            }
-            if self.simulator && argument == "CODE_SIGNING_ALLOWED=YES" {
-                *argument = "CODE_SIGNING_ALLOWED=NO".to_owned();
-            }
-        }
+            &format!("platform={platform},id={}", self.udid),
+            "testFileCommandServer",
+        ));
         let log = File::create(self.project.path().join("xcodebuild.log"))?;
         let stderr = log.try_clone()?;
         *self.process.lock().await = Some(ManagedProcess::spawn_with_stdio(
-            "xcodebuild",
+            "env",
             &arguments,
             Stdio::from(log),
             Stdio::from(stderr),
@@ -195,7 +165,10 @@ impl XcodeSession {
         })
         .await
         .map_err(|_| anyhow::anyhow!("Xcode file command timed out; do not retry input blindly"))?;
-        in_flight.completed = result.is_ok();
+        in_flight.completed = result
+            .as_ref()
+            .err()
+            .is_none_or(|error| error.is::<Rejected>());
         result
     }
 
@@ -387,7 +360,9 @@ mod tests {
         let bundle_identifier = "org.devicesimulatormcp.runner.teamabcdefghij";
         let mut session = XcodeSession::new(&udid, "ABCDEFGHIJ", Some(bundle_identifier)).unwrap();
         session.simulator = true;
-        session.start().await.unwrap();
+        let sources = write_runner_project("ABCDEFGHIJ").unwrap();
+        let test_run = build::simulator(sources.path(), &udid).await.unwrap();
+        session.start(&test_run).await.unwrap();
         let mut launch = Map::new();
         launch.insert("bundle_identifier".to_owned(), json!(bundle_identifier));
         session.request("launch", launch).await.unwrap();
@@ -404,6 +379,14 @@ mod tests {
             / application["width"].as_f64().unwrap();
         let vertical = (frame["y"].as_f64().unwrap() + frame["height"].as_f64().unwrap() / 2.0)
             / application["height"].as_f64().unwrap();
+        let mut unfocused = Map::new();
+        unfocused.insert("text".to_owned(), json!("lost"));
+        let error = session.request("type", unfocused).await.unwrap_err();
+        assert!(error.is::<Rejected>(), "{error}");
+        let mut activate = Map::new();
+        activate.insert("bundle_identifier".to_owned(), json!(bundle_identifier));
+        session.request("activate", activate).await.unwrap();
+        assert_eq!(input["role"], "textField");
         let mut tap = Map::new();
         tap.insert("x".to_owned(), json!(horizontal));
         tap.insert("y".to_owned(), json!(vertical));
