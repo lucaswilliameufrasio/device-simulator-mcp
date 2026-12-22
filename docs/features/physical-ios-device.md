@@ -181,3 +181,12 @@ completion and never resubmit the action.
   failed with `No Account for Team`; the local Xcode-managed-profile path avoids
   that setup issue. The runner now explicitly requests automatic Xcode signing
   while omitting provisioning-update and device-registration flags.
+- On 2026-12-22, the one-time signing and built-in USB flow was validated on an
+  iPhone 14 with iOS 27.2.1 and a Personal Team. Preparation ran in a desktop
+  session; every start below ran over SSH without a team ID or keychain access.
+  Start took 4 to 9 seconds, tap and typing about 0.5 seconds, a 71-element
+  inspection 0.3 seconds. The run also covered `device_step` with input and
+  accessibility, swipe, `keep_app_state`, a refused second session, a real
+  system alert, stop and immediate restart. The `xcode` transport passed start,
+  inspection, tap and typing at about 1.1 seconds per command. A wireless
+  session and profile renewal after seven days were not tested.
