@@ -311,7 +311,10 @@ fn protocol_cancellation_kills_input_process_and_releases_session() {
         "params":{"name":"device_type","arguments":{"text":"sample"}}}),
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !pid_file.exists() && std::time::Instant::now() < deadline {
+    // The shell creates the file before it writes the PID.
+    while !std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'))
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let pid: i32 = std::fs::read_to_string(&pid_file)

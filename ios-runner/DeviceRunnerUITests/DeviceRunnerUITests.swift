@@ -2,8 +2,32 @@ import Foundation
 import XCTest
 
 final class DeviceRunnerUITests: XCTestCase {
+    private var issues = [String]()
+
+    override func setUp() {
+        super.setUp()
+        continueAfterFailure = true
+    }
+
+    // XCTest reports failed input as test issues, not as thrown errors. Each one
+    // becomes the answer to its command instead of failing the endless test.
+    override func record(_ issue: XCTIssue) {
+        issues.append(issue.compactDescription)
+    }
+
+    private func takeIssues() -> [String] {
+        defer {
+            issues.removeAll()
+        }
+        return issues
+    }
+
+    private func server() -> DeviceRunnerCommandServer {
+        DeviceRunnerCommandServer(port: 39173, takeIssues: { [unowned self] in takeIssues() })
+    }
+
     func testPersistentCommandServer() throws {
-        try DeviceRunnerCommandServer(port: 39173).run()
+        try server().run()
     }
 
     func testFileCommandServer() throws {
@@ -15,6 +39,6 @@ final class DeviceRunnerUITests: XCTestCase {
               mailbox != ".." else {
             throw NSError(domain: "DeviceRunner", code: 1)
         }
-        try DeviceRunnerCommandServer(port: 39173).runFiles(mailbox: mailbox)
+        try server().runFiles(mailbox: mailbox)
     }
 }

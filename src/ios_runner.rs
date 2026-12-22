@@ -1,6 +1,8 @@
 //! MCP-owned XCTest sessions for physical iOS devices.
+mod build;
 pub(crate) mod prepare;
 mod signing;
+mod usbmux;
 mod xcode;
 
 use std::{
@@ -21,18 +23,18 @@ use anyhow::Context;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::Mutex,
     time::{Instant, timeout},
 };
 
-use crate::process::ManagedProcess;
+use crate::process::{CommandRunner, ManagedProcess, ProcessCommandRunner};
 
 const REMOTE_RUNNER_PORT: u16 = 39_173;
 const MAX_REQUEST_BYTES: usize = 1_048_576;
 const MAX_RESPONSE_BYTES: usize = 6_291_456;
-const RUNNER_START_TIMEOUT: Duration = Duration::from_secs(240);
+const RUNNER_START_TIMEOUT: Duration = Duration::from_secs(110);
 const RUNNER_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNNER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_XCODEBUILD_LOG_TAIL_BYTES: usize = 8192;
@@ -54,6 +56,7 @@ pub(crate) struct Manager {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transport {
+    Usb,
     Xcode,
     Iproxy,
 }
@@ -64,35 +67,110 @@ pub(crate) fn configured_transport() -> anyhow::Result<Transport> {
 
 fn parse_transport(value: Option<&str>) -> anyhow::Result<Transport> {
     match value {
-        None | Some("xcode") => Ok(Transport::Xcode),
+        None | Some("usb") => Ok(Transport::Usb),
+        Some("xcode") => Ok(Transport::Xcode),
         Some("iproxy") => Ok(Transport::Iproxy),
-        _ => anyhow::bail!("IOS_RUNNER_TRANSPORT must be xcode or iproxy"),
+        _ => anyhow::bail!("IOS_RUNNER_TRANSPORT must be usb, xcode or iproxy"),
+    }
+}
+
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+type RunnerStream = Box<dyn Stream>;
+
+/// How the Mac reaches the runner's loopback port.
+enum Link {
+    Usb(String),
+    Local(u16),
+}
+
+impl Link {
+    /// `Ok(None)` means the runner is not listening yet.
+    async fn connect(&self) -> anyhow::Result<Option<RunnerStream>> {
+        match self {
+            Self::Usb(udid) => Ok(usbmux::connect(udid, REMOTE_RUNNER_PORT)
+                .await?
+                .map(|stream| Box::new(stream) as RunnerStream)),
+            Self::Local(port) => {
+                let connection = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, *port));
+                Ok(
+                    match timeout(Duration::from_millis(500), connection).await {
+                        Ok(Ok(stream)) => Some(Box::new(stream)),
+                        _ => None,
+                    },
+                )
+            }
+        }
     }
 }
 
 struct RunningSession {
-    stream: Mutex<TcpStream>,
+    stream: Mutex<RunnerStream>,
     xcodebuild: Mutex<ManagedProcess>,
-    iproxy: Mutex<ManagedProcess>,
+    iproxy: Mutex<Option<ManagedProcess>>,
     _project: TempDir,
     next_request_id: AtomicU64,
 }
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StartOptions<'a> {
+    pub app_bundle_identifier: Option<&'a str>,
+    /// Bring the app to the foreground instead of relaunching it.
+    pub keep_app_state: bool,
+}
+
+impl StartOptions<'_> {
+    fn open_app_request(&self) -> Option<(&'static str, Map<String, Value>)> {
+        let bundle_identifier = self.app_bundle_identifier?;
+        let mut payload = Map::new();
+        payload.insert("bundle_identifier".to_owned(), json!(bundle_identifier));
+        let command = if self.keep_app_state {
+            "activate"
+        } else {
+            "launch"
+        };
+        Some((command, payload))
+    }
+}
+
+/// The runner answered that the command failed; the session is still usable.
+#[derive(Debug)]
+struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "XCTest runner rejected the request: {}", self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 impl Manager {
     pub(crate) async fn start(
         &self,
         udid: &str,
         automation_udid: &str,
-        app_bundle_identifier: Option<&str>,
+        options: StartOptions<'_>,
     ) -> anyhow::Result<String> {
         validate_udid(udid)?;
         validate_udid(automation_udid)?;
-        if let Some(bundle_identifier) = app_bundle_identifier {
+        if let Some(bundle_identifier) = options.app_bundle_identifier {
             validate_bundle_identifier(bundle_identifier)?;
         }
+        let transport = configured_transport()?;
+        if transport != Transport::Xcode && self.reuse(udid, options).await? {
+            return Ok(format!(
+                "Physical iPhone XCTest runner is already running for {udid}"
+            ));
+        }
+        let team_id = match configured_team_id()? {
+            Some(team_id) => team_id,
+            None => build::prepared_team(automation_udid)?,
+        };
+        ensure_unlocked(automation_udid).await?;
+        let test_run = build::ensure(&team_id, automation_udid, None).await?;
 
-        if configured_transport()? == Transport::Xcode {
-            let team_id = configured_team_id()?;
+        if transport == Transport::Xcode {
             let previous = self.xcode_sessions.lock().await.remove(udid);
             if let Some(previous) = previous {
                 previous.stop().await;
@@ -100,115 +178,53 @@ impl Manager {
             let session = Arc::new(xcode::XcodeSession::new(
                 automation_udid,
                 &team_id,
-                app_bundle_identifier,
+                options.app_bundle_identifier,
             )?);
-            session.start().await?;
-            if let Some(bundle_identifier) = app_bundle_identifier {
-                let mut payload = Map::new();
-                payload.insert("bundle_identifier".to_owned(), json!(bundle_identifier));
-                session.request("launch", payload).await?;
+            session.start(&test_run).await?;
+            if let Some((command, payload)) = options.open_app_request()
+                && let Err(error) = session.request(command, payload).await
+            {
+                session.stop().await;
+                return Err(error);
             }
             self.xcode_sessions
                 .lock()
                 .await
                 .insert(udid.to_owned(), session);
             return Ok(
-                "Xcode-only iPhone control is ready; persistent XCTest uses app-container files without iproxy"
+                "Xcode-only iPhone control is ready; persistent XCTest uses app-container files"
                     .to_owned(),
             );
         }
 
-        let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(udid) {
-            if session.request("health", Map::new()).await.is_ok() {
-                if let Some(bundle_identifier) = app_bundle_identifier {
-                    session.launch(bundle_identifier.to_owned()).await?;
-                }
-                return Ok(format!(
-                    "Physical iPhone XCTest runner is already running for {udid}"
-                ));
-            }
-            let stale_session = sessions.remove(udid);
-            if let Some(stale_session) = stale_session {
-                stale_session.stop().await;
-            }
-        }
-
-        let team_id = configured_team_id()?;
-        let project = write_runner_project(&team_id)?;
-        let allow_provisioning_updates =
-            configure_physical_signing(project.path(), &team_id, automation_udid)?;
-        let local_port = reserve_local_port()?;
-        let iproxy_binary =
-            std::env::var("IOS_IPROXY_BINARY").unwrap_or_else(|_| "iproxy".to_owned());
-        let iproxy_arguments = iproxy_arguments(automation_udid, local_port);
-        let mut iproxy = ManagedProcess::spawn(&iproxy_binary, &iproxy_arguments).map_err(|_| {
-            anyhow::anyhow!(
-                "iproxy transport requires iproxy; run brew install libusbmuxd, or select IOS_RUNNER_TRANSPORT=xcode"
-            )
-        })?;
-
-        let result_bundle = project.path().join("runner.xcresult");
-        let derived_data = derived_data_directory()?;
-        let xcodebuild_arguments = xcodebuild_arguments(
-            project.path(),
-            &derived_data,
-            &result_bundle,
-            automation_udid,
-            &team_id,
-            allow_provisioning_updates,
-        );
-        let xcodebuild_log = project.path().join("xcodebuild.log");
-        let xcodebuild_stdout = File::create(&xcodebuild_log)?;
-        let xcodebuild_stderr = xcodebuild_stdout.try_clone()?;
-        let xcodebuild = match ManagedProcess::spawn_with_stdio(
-            "xcodebuild",
-            &xcodebuild_arguments,
-            Stdio::from(xcodebuild_stdout),
-            Stdio::from(xcodebuild_stderr),
-        ) {
-            Ok(process) => process,
-            Err(error) => {
-                iproxy.stop().await;
-                return Err(error).context("could not start the physical iPhone XCTest runner");
-            }
-        };
-        let mut xcodebuild = xcodebuild;
-
-        let stream = match wait_for_runner(local_port, &mut xcodebuild, &mut iproxy).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                xcodebuild.stop().await;
-                let error =
-                    with_xcodebuild_diagnostics(error, &xcodebuild_log, automation_udid, &team_id);
-                iproxy.stop().await;
-                return Err(error);
-            }
-        };
-
-        let session = Arc::new(RunningSession {
-            stream: Mutex::new(stream),
-            xcodebuild: Mutex::new(xcodebuild),
-            iproxy: Mutex::new(iproxy),
-            _project: project,
-            next_request_id: AtomicU64::new(1),
-        });
-
-        if let Err(error) = session.request("health", Map::new()).await {
-            session.stop().await;
-            return Err(error.context("XCTest runner did not pass its health check"));
-        }
-        if let Some(bundle_identifier) = app_bundle_identifier
-            && let Err(error) = session.launch(bundle_identifier.to_owned()).await
+        let session =
+            Arc::new(RunningSession::start(transport, automation_udid, &team_id, &test_run).await?);
+        if let Some((command, payload)) = options.open_app_request()
+            && let Err(error) = session.request(command, payload).await
         {
             session.stop().await;
             return Err(error);
         }
-
-        sessions.insert(udid.to_owned(), session);
+        self.sessions.lock().await.insert(udid.to_owned(), session);
         Ok(format!(
             "Started the MCP-owned XCTest runner for physical iPhone {udid}"
         ))
+    }
+
+    /// Keeps a healthy session; discards a broken one.
+    async fn reuse(&self, udid: &str, options: StartOptions<'_>) -> anyhow::Result<bool> {
+        let Some(session) = self.sessions.lock().await.get(udid).cloned() else {
+            return Ok(false);
+        };
+        if session.request("health", Map::new()).await.is_err() {
+            self.sessions.lock().await.remove(udid);
+            session.stop().await;
+            return Ok(false);
+        }
+        if let Some((command, payload)) = options.open_app_request() {
+            self.request(udid, command, payload).await?;
+        }
+        Ok(true)
     }
 
     pub(crate) async fn stop(&self, udid: &str) -> anyhow::Result<String> {
@@ -310,7 +326,7 @@ impl Manager {
                 )
             })?;
         let result = session.request(command, payload).await;
-        if result.is_err() {
+        if result.as_ref().is_err_and(|error| !error.is::<Rejected>()) {
             let mut sessions = self.sessions.lock().await;
             if sessions
                 .get(udid)
@@ -326,11 +342,63 @@ impl Manager {
 }
 
 impl RunningSession {
-    async fn launch(&self, bundle_identifier: String) -> anyhow::Result<()> {
-        let mut payload = Map::new();
-        payload.insert("bundle_identifier".to_owned(), json!(bundle_identifier));
-        self.request("launch", payload).await?;
-        Ok(())
+    async fn start(
+        transport: Transport,
+        udid: &str,
+        team_id: &str,
+        test_run: &Path,
+    ) -> anyhow::Result<Self> {
+        let project = tempfile::tempdir()?;
+        let mut iproxy = None;
+        let link = if transport == Transport::Iproxy {
+            let local_port = reserve_local_port()?;
+            let binary = std::env::var("IOS_IPROXY_BINARY").unwrap_or_else(|_| "iproxy".to_owned());
+            iproxy = Some(
+                ManagedProcess::spawn(&binary, &iproxy_arguments(udid, local_port)).map_err(
+                    |_| {
+                        anyhow::anyhow!(
+                            "iproxy transport requires iproxy; unset IOS_RUNNER_TRANSPORT to use the built-in USB connection"
+                        )
+                    },
+                )?,
+            );
+            Link::Local(local_port)
+        } else {
+            let link = Link::Usb(udid.to_owned());
+            ensure_runner_port_is_free(&link).await?;
+            link
+        };
+        let log_path = project.path().join("xcodebuild.log");
+        let log = File::create(&log_path)?;
+        let mut xcodebuild = ManagedProcess::spawn_with_stdio(
+            "xcodebuild",
+            &test_arguments(
+                test_run,
+                &project.path().join("runner.xcresult"),
+                &format!("platform=iOS,id={udid}"),
+                "testPersistentCommandServer",
+            ),
+            Stdio::from(log.try_clone()?),
+            Stdio::from(log),
+        )
+        .context("could not start the physical iPhone XCTest runner")?;
+        let stream = match wait_for_runner(&link, &mut xcodebuild, iproxy.as_mut()).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                xcodebuild.stop().await;
+                if let Some(iproxy) = &mut iproxy {
+                    iproxy.stop().await;
+                }
+                return Err(with_xcodebuild_diagnostics(error, &log_path, udid, team_id));
+            }
+        };
+        Ok(Self {
+            stream: Mutex::new(stream),
+            xcodebuild: Mutex::new(xcodebuild),
+            iproxy: Mutex::new(iproxy),
+            _project: project,
+            next_request_id: AtomicU64::new(1),
+        })
     }
 
     async fn request(&self, command: &str, payload: Map<String, Value>) -> anyhow::Result<Value> {
@@ -341,12 +409,14 @@ impl RunningSession {
     async fn stop(&self) {
         let _ = timeout(Duration::from_secs(2), self.request("shutdown", Map::new())).await;
         self.xcodebuild.lock().await.stop().await;
-        self.iproxy.lock().await.stop().await;
+        if let Some(iproxy) = self.iproxy.lock().await.as_mut() {
+            iproxy.stop().await;
+        }
     }
 }
 
 async fn request_on_stream(
-    stream: &Mutex<TcpStream>,
+    stream: &Mutex<RunnerStream>,
     request_id: String,
     command: &str,
     payload: Map<String, Value>,
@@ -382,14 +452,13 @@ fn validate_response(response: Value, request_id: &str) -> anyhow::Result<Value>
         response.get("request_id").and_then(Value::as_str) == Some(request_id),
         "XCTest runner response did not match the request"
     );
-    anyhow::ensure!(
-        response.get("ok").and_then(Value::as_bool) == Some(true),
-        "XCTest runner rejected the request: {}",
-        response
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        let error = response
             .get("error")
             .and_then(Value::as_str)
-            .unwrap_or("unknown runner error")
-    );
+            .unwrap_or("unknown runner error");
+        return Err(Rejected(error.to_owned()).into());
+    }
     response
         .get("result")
         .cloned()
@@ -397,7 +466,7 @@ fn validate_response(response: Value, request_id: &str) -> anyhow::Result<Value>
 }
 
 async fn read_line_bounded(
-    stream: &mut TcpStream,
+    stream: &mut RunnerStream,
     maximum_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
     let mut line = Vec::new();
@@ -429,11 +498,58 @@ async fn read_line_bounded(
     }
 }
 
+/// The runner serves one client. A busy port belongs to another MCP process:
+/// starting anyway would replace its runner in the middle of an operation.
+async fn ensure_runner_port_is_free(link: &Link) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while link.connect().await?.is_some() {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "another session is already controlling this iPhone; call device_stop there, or close the DeviceRunner test app on the phone"
+        );
+        tokio::time::sleep(RUNNER_POLL_INTERVAL).await;
+    }
+    Ok(())
+}
+
+async fn ensure_unlocked(udid: &str) -> anyhow::Result<()> {
+    let arguments = [
+        "devicectl",
+        "device",
+        "info",
+        "lockState",
+        "--device",
+        udid,
+        "--json-output",
+        "-",
+    ]
+    .map(str::to_owned);
+    // Only a clear answer stops the start; older Xcode versions lack this query.
+    if let Ok(output) = ProcessCommandRunner.run("xcrun", &arguments).await
+        && output.success
+    {
+        anyhow::ensure!(
+            !reports_locked(&output.stdout),
+            "the iPhone is locked; unlock it and try again"
+        );
+    }
+    Ok(())
+}
+
+fn reports_locked(output: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(output).is_ok_and(|state| {
+        state
+            .pointer("/result/passcodeRequired")
+            .and_then(Value::as_bool)
+            == Some(true)
+    })
+}
+
 async fn wait_for_runner(
-    local_port: u16,
+    link: &Link,
     xcodebuild: &mut ManagedProcess,
-    iproxy: &mut ManagedProcess,
-) -> anyhow::Result<TcpStream> {
+    mut iproxy: Option<&mut ManagedProcess>,
+) -> anyhow::Result<RunnerStream> {
     let deadline = Instant::now() + RUNNER_START_TIMEOUT;
     loop {
         if xcodebuild.child.try_wait()?.is_some() {
@@ -441,17 +557,14 @@ async fn wait_for_runner(
                 "xcodebuild exited before the physical iPhone runner was ready; check Xcode signing, device trust, and Developer Mode"
             );
         }
-        if iproxy.child.try_wait()?.is_some() {
+        if let Some(iproxy) = iproxy.as_mut()
+            && iproxy.child.try_wait()?.is_some()
+        {
             anyhow::bail!(
                 "iproxy exited before the physical iPhone runner was ready; verify the USB connection and pairing"
             );
         }
-        if let Ok(Ok(stream)) = timeout(
-            Duration::from_millis(500),
-            TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_port)),
-        )
-        .await
-        {
+        if let Some(stream) = link.connect().await? {
             let connection = Mutex::new(stream);
             let readiness = timeout(
                 Duration::from_secs(2),
@@ -466,7 +579,7 @@ async fn wait_for_runner(
         }
         if Instant::now() >= deadline {
             anyhow::bail!(
-                "physical iPhone XCTest runner startup timed out; unlock the iPhone, enable Developer Mode, trust the signing certificate, and verify provisioning"
+                "physical iPhone XCTest runner startup timed out; unlock the iPhone, enable Developer Mode, and trust the signing certificate"
             );
         }
         tokio::time::sleep(RUNNER_POLL_INTERVAL).await;
@@ -582,30 +695,12 @@ fn validate_local_automatic_signing_settings(
     Ok(())
 }
 
-fn derived_data_directory() -> anyhow::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("IOS_RUNNER_CACHE_DIR") {
-        let path = PathBuf::from(path);
-        std::fs::create_dir_all(&path)?;
-        return Ok(path.join(env!("CARGO_PKG_VERSION")));
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("HOME is required to cache the XCTest runner"))?;
-    let path = home
-        .join("Library")
-        .join("Caches")
-        .join("device-simulator-mcp")
-        .join("ios-runner")
-        .join(env!("CARGO_PKG_VERSION"));
-    std::fs::create_dir_all(&path)?;
-    Ok(path)
-}
-
-fn configured_team_id() -> anyhow::Result<String> {
-    let team_id = std::env::var("IOS_DEVICE_TEAM_ID")
-        .map_err(|_| anyhow::anyhow!("physical iPhone runner requires IOS_DEVICE_TEAM_ID"))?;
+fn configured_team_id() -> anyhow::Result<Option<String>> {
+    let Ok(team_id) = std::env::var("IOS_DEVICE_TEAM_ID") else {
+        return Ok(None);
+    };
     validate_team_id(&team_id)?;
-    Ok(team_id)
+    Ok(Some(team_id))
 }
 
 pub(crate) fn validate_team_id(team_id: &str) -> anyhow::Result<()> {
@@ -658,47 +753,36 @@ fn iproxy_arguments(udid: &str, local_port: u16) -> Vec<String> {
     ]
 }
 
-fn xcodebuild_arguments(
-    project_directory: &Path,
-    derived_data: &Path,
+fn test_arguments(
+    test_run: &Path,
     result_bundle: &Path,
-    udid: &str,
-    team_id: &str,
-    allow_provisioning_updates: bool,
+    destination: &str,
+    test: &str,
 ) -> Vec<String> {
-    let mut arguments = vec![
-        "test".to_owned(),
-        "-quiet".to_owned(),
-        "-project".to_owned(),
-        project_directory
-            .join("DeviceRunner.xcodeproj")
-            .display()
-            .to_string(),
-        "-scheme".to_owned(),
-        "DeviceRunner".to_owned(),
-        "-destination".to_owned(),
-        format!("platform=iOS,id={udid}"),
-        "-destination-timeout".to_owned(),
-        "30".to_owned(),
-        "-derivedDataPath".to_owned(),
-        derived_data.display().to_string(),
-        "-resultBundlePath".to_owned(),
-        result_bundle.display().to_string(),
-        "-parallel-testing-enabled".to_owned(),
-        "NO".to_owned(),
-        "-test-timeouts-enabled".to_owned(),
-        "NO".to_owned(),
-        "-only-testing:DeviceRunnerUITests/DeviceRunnerUITests/testPersistentCommandServer"
-            .to_owned(),
-        format!("DEVELOPMENT_TEAM={team_id}"),
-        "CODE_SIGN_STYLE=Automatic".to_owned(),
-        "CODE_SIGNING_ALLOWED=YES".to_owned(),
-    ];
-    if allow_provisioning_updates {
-        arguments.push("-allowProvisioningUpdates".to_owned());
-        arguments.push("-allowProvisioningDeviceRegistration".to_owned());
-    }
-    arguments
+    let test = format!("-only-testing:DeviceRunnerUITests/DeviceRunnerUITests/{test}");
+    [
+        "test-without-building",
+        "-quiet",
+        "-xctestrun",
+        &test_run.display().to_string(),
+        "-destination",
+        destination,
+        "-destination-timeout",
+        "30",
+        "-resultBundlePath",
+        &result_bundle.display().to_string(),
+        "-parallel-testing-enabled",
+        "NO",
+        "-test-timeouts-enabled",
+        "NO",
+        // A failure would otherwise pull a diagnostics archive with personal
+        // data from the iPhone, which nothing here reads.
+        "-collect-test-diagnostics",
+        "never",
+        &test,
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 fn configured_provisioning_updates() -> anyhow::Result<bool> {
@@ -754,6 +838,11 @@ fn with_xcodebuild_diagnostics(
         return error;
     }
     let mut diagnostics = String::from_utf8_lossy(&log_tail).into_owned();
+    let hint = failure_hint(&diagnostics);
+    if !hint.is_empty() {
+        // The cause is known; the raw log would only bury the instruction.
+        return anyhow::anyhow!("{error}{hint}");
+    }
     for identifier in [udid, team_id] {
         diagnostics = diagnostics.replace(identifier, "[redacted]");
     }
@@ -762,6 +851,29 @@ fn with_xcodebuild_diagnostics(
         return error;
     }
     anyhow::anyhow!("{error}; xcodebuild log tail:\n{diagnostics}")
+}
+
+/// Turns common xcodebuild failures into the action that fixes them.
+fn failure_hint(log: &str) -> &'static str {
+    let mentions = |texts: &[&str]| texts.iter().any(|text| log.contains(text));
+    if mentions(&["errSecInternalComponent"]) {
+        "; the keychain is locked in this session (usual over SSH). Run `device-simulator-mcp prepare-ios-runner` once in a terminal on the Mac desktop; later starts do not need the keychain"
+    } else if mentions(&[
+        "explicitly trusted",
+        "invalid code signature",
+        "Certificate is not trusted",
+    ]) {
+        "; on the iPhone, open Settings > General > VPN & Device Management and trust the developer, then try again"
+    } else if mentions(&[
+        "No Account for Team",
+        "No profiles for",
+        "requires a provisioning profile",
+        "doesn't include the currently selected device",
+    ]) {
+        "; no usable profile exists for this team. Run `device-simulator-mcp prepare-ios-runner` to see how to create one"
+    } else {
+        ""
+    }
 }
 
 #[cfg(test)]
@@ -778,8 +890,9 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_xcode_and_requires_explicit_iproxy_selection() {
-        assert_eq!(parse_transport(None).unwrap(), Transport::Xcode);
+    fn defaults_to_usb_and_requires_explicit_alternatives() {
+        assert_eq!(parse_transport(None).unwrap(), Transport::Usb);
+        assert_eq!(parse_transport(Some("usb")).unwrap(), Transport::Usb);
         assert_eq!(parse_transport(Some("xcode")).unwrap(), Transport::Xcode);
         assert_eq!(parse_transport(Some("iproxy")).unwrap(), Transport::Iproxy);
         assert!(parse_transport(Some("auto")).is_err());
@@ -795,43 +908,78 @@ mod tests {
     }
 
     #[test]
-    fn builds_xcodebuild_arguments_for_one_physical_udid() {
-        let arguments = xcodebuild_arguments(
-            Path::new("/runner"),
-            Path::new("/derived"),
+    fn runs_the_prebuilt_test_without_signing_or_provisioning() {
+        let arguments = test_arguments(
+            Path::new("/builds/runner.xctestrun"),
             Path::new("/results.xcresult"),
-            "device-123",
-            "ABCDEFGHIJ",
-            false,
+            "platform=iOS,id=device-123",
+            "testPersistentCommandServer",
         );
+        assert_eq!(arguments[0], "test-without-building");
+        assert!(arguments.contains(&"/builds/runner.xctestrun".to_owned()));
         assert!(arguments.contains(&"platform=iOS,id=device-123".to_owned()));
-        assert!(arguments.contains(&"DEVELOPMENT_TEAM=ABCDEFGHIJ".to_owned()));
-        assert!(arguments.contains(&"CODE_SIGN_STYLE=Automatic".to_owned()));
-        assert!(arguments.contains(&"-parallel-testing-enabled".to_owned()));
-        assert!(arguments.contains(&"NO".to_owned()));
         assert!(
             !arguments
                 .iter()
-                .any(|argument| argument.starts_with("-allowProvisioning"))
+                .any(|argument| argument.contains("SIGN") || argument.contains("allowProv"))
         );
     }
 
     #[test]
-    fn provisioning_and_device_registration_require_explicit_opt_in() {
+    fn provisioning_updates_require_explicit_opt_in() {
         assert!(!parse_provisioning_updates(None).unwrap());
         assert!(!parse_provisioning_updates(Some("false")).unwrap());
         assert!(parse_provisioning_updates(Some("true")).unwrap());
         assert!(parse_provisioning_updates(Some("yes")).is_err());
-        let arguments = xcodebuild_arguments(
-            Path::new("/runner"),
-            Path::new("/derived"),
-            Path::new("/result.xcresult"),
-            "device-123",
-            "ABCDEFGHIJ",
-            true,
+    }
+
+    #[test]
+    fn explains_common_startup_failures() {
+        assert!(failure_hint("errSecInternalComponent").contains("keychain"));
+        assert!(failure_hint("has not been explicitly trusted").contains("VPN"));
+        assert!(failure_hint("No Account for Team \"X\"").contains("prepare-ios-runner"));
+        assert_eq!(failure_hint("other"), "");
+
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("xcodebuild.log");
+        std::fs::write(&log, "noise\nDeveloper App Certificate is not trusted.").unwrap();
+        let error = with_xcodebuild_diagnostics(anyhow::anyhow!("failed"), &log, "D", "T");
+        assert!(error.to_string().contains("trust the developer"));
+        assert!(!error.to_string().contains("noise"));
+    }
+
+    #[test]
+    fn only_a_clear_answer_reports_a_locked_phone() {
+        assert!(reports_locked(br#"{"result":{"passcodeRequired":true}}"#));
+        assert!(!reports_locked(br#"{"result":{"passcodeRequired":false}}"#));
+        assert!(!reports_locked(b"{}"));
+        assert!(!reports_locked(b"text"));
+    }
+
+    #[test]
+    fn a_runner_rejection_is_distinguished_from_a_broken_session() {
+        let rejected = json!({"protocol_version":1,"request_id":"1","ok":false,"error":"no focus"});
+        let error = validate_response(rejected, "1").unwrap_err();
+        assert!(error.is::<Rejected>());
+        assert!(error.to_string().contains("no focus"));
+        let mismatched = json!({"protocol_version":1,"request_id":"2","ok":true,"result":{}});
+        assert!(
+            !validate_response(mismatched, "1")
+                .unwrap_err()
+                .is::<Rejected>()
         );
-        assert!(arguments.contains(&"-allowProvisioningUpdates".to_owned()));
-        assert!(arguments.contains(&"-allowProvisioningDeviceRegistration".to_owned()));
+    }
+
+    #[test]
+    fn keeps_app_state_only_when_requested() {
+        let mut options = StartOptions {
+            app_bundle_identifier: Some("com.example.app"),
+            keep_app_state: false,
+        };
+        assert_eq!(options.open_app_request().unwrap().0, "launch");
+        options.keep_app_state = true;
+        assert_eq!(options.open_app_request().unwrap().0, "activate");
+        assert!(StartOptions::default().open_app_request().is_none());
     }
 
     #[test]
@@ -950,9 +1098,14 @@ mod tests {
                 .unwrap();
         });
         let stream = TcpStream::connect(address).await.unwrap();
-        let result = request_on_stream(&Mutex::new(stream), "73".to_owned(), "health", Map::new())
-            .await
-            .unwrap();
+        let result = request_on_stream(
+            &Mutex::new(Box::new(stream) as RunnerStream),
+            "73".to_owned(),
+            "health",
+            Map::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(result["state"], "ready");
         server.await.unwrap();
     }
@@ -981,8 +1134,13 @@ mod tests {
                 .unwrap();
         });
         let stream = TcpStream::connect(address).await.unwrap();
-        let result =
-            request_on_stream(&Mutex::new(stream), "73".to_owned(), "health", Map::new()).await;
+        let result = request_on_stream(
+            &Mutex::new(Box::new(stream) as RunnerStream),
+            "73".to_owned(),
+            "health",
+            Map::new(),
+        )
+        .await;
         assert!(result.is_err());
         server.await.unwrap();
     }

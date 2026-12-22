@@ -58,6 +58,10 @@ struct StartParameters {
     device_id: Option<String>,
     /// Optional app bundle ID to launch and inspect on a physical iPhone.
     app_bundle_id: Option<String>,
+    /// With app_bundle_id: bring the app to the front and keep its current
+    /// screen instead of relaunching it. Default false.
+    #[serde(default)]
+    keep_app_state: bool,
 }
 
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -393,7 +397,7 @@ impl DeviceSimulatorMcp {
             "backend":backend,
             "target":target.as_ref().map(device::DeviceTarget::kind).unwrap_or("unselected"),
             "device_id":target.as_ref().map(device::DeviceTarget::id),
-            "input_backend":if physical { if has_wda {"webdriveragent"} else if matches!(ios_runner::configured_transport(), Ok(ios_runner::Transport::Iproxy)) {"xctest_usb"} else {"xctest_xcode"} } else {"native"},
+            "input_backend":if physical { if has_wda {"webdriveragent"} else if matches!(ios_runner::configured_transport(), Ok(ios_runner::Transport::Usb | ios_runner::Transport::Iproxy)) {"xctest_usb"} else {"xctest_xcode"} } else {"native"},
             "input_requires_device_start":physical && !has_wda,
             "step_input_supported":!xcode_only,
             "standalone_input_timeout_ms":if xcode_only {300000} else {20000},
@@ -437,7 +441,7 @@ impl DeviceSimulatorMcp {
     }
 
     #[tool(
-        description = "Start inspection for the selected device. On a physical iPhone this builds and installs the signed XCTest runner. IOS_RUNNER_TRANSPORT selects xcode (persistent app-container file exchange, no iproxy) or iproxy (persistent USB socket); optionally launch an app by bundle ID."
+        description = "Start inspection for the selected device. On a physical iPhone this installs and runs the signed XCTest runner, building it only when no valid build exists; prepare-ios-runner signs it once. The default connection is USB; IOS_RUNNER_TRANSPORT=xcode exchanges files without a cable but cannot run input steps. Optionally opens an app by bundle ID."
     )]
     async fn device_start(
         &self,
@@ -466,7 +470,16 @@ impl DeviceSimulatorMcp {
                         match physical.automation_udid(self.runner.as_ref()).await {
                             Ok(automation_udid) => {
                                 self.ios_runner
-                                    .start(udid, &automation_udid, parameters.app_bundle_id.as_deref())
+                                    .start(
+                                        udid,
+                                        &automation_udid,
+                                        ios_runner::StartOptions {
+                                            app_bundle_identifier: parameters
+                                                .app_bundle_id
+                                                .as_deref(),
+                                            keep_app_state: parameters.keep_app_state,
+                                        },
+                                    )
                                     .await
                             }
                             Err(error) => Err(error),
@@ -786,7 +799,7 @@ impl DeviceSimulatorMcp {
                 ))
         {
             return failure(anyhow::anyhow!(
-                "Xcode-only control cannot fit the device_step deadline; use standalone tap/swipe/type/inspect tools or IOS_RUNNER_TRANSPORT=iproxy; no actions were submitted"
+                "Xcode-only control cannot fit the device_step deadline; use standalone tap/swipe/type/inspect tools or the default USB transport; no actions were submitted"
             ));
         }
         let persistent_ios = target.is_persistent_ios();
@@ -3186,6 +3199,7 @@ mod tests {
             std::env::set_var("DEVICE_IOS_TARGET", "device");
             std::env::set_var("IOS_DEVICE_UDID", "physical-device-test");
             std::env::remove_var("IOS_WDA_URL");
+            std::env::set_var("IOS_RUNNER_TRANSPORT", "xcode");
         }
         let runner = Arc::new(FakeCommandRunner::default());
         let service = DeviceSimulatorMcp {
@@ -3213,6 +3227,7 @@ mod tests {
         unsafe {
             std::env::remove_var("DEVICE_PLATFORM");
             std::env::remove_var("DEVICE_IOS_TARGET");
+            std::env::remove_var("IOS_RUNNER_TRANSPORT");
             std::env::remove_var("IOS_DEVICE_UDID");
         }
     }
@@ -3299,7 +3314,7 @@ mod tests {
             std::env::set_var("DEVICE_PLATFORM", "ios");
             std::env::set_var("DEVICE_IOS_TARGET", "device");
             std::env::set_var("IOS_DEVICE_UDID", "physical-device-test");
-            std::env::set_var("IOS_RUNNER_TRANSPORT", "iproxy");
+            std::env::remove_var("IOS_RUNNER_TRANSPORT");
             std::env::remove_var("IOS_WDA_URL");
         }
         let runner = Arc::new(FakeCommandRunner::default());

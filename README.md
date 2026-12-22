@@ -58,7 +58,7 @@ device-simulator-mcp install-mcp --client codex --platform android --apply
 
 # Persist runner transport and local signing settings without selecting a device.
 device-simulator-mcp install-mcp --client opencode \
-  --ios-runner-transport iproxy --ios-runner-signing-mode local --apply
+  --ios-runner-transport usb --ios-runner-signing-mode local --apply
 
 # Run from the project root to add the server only to that project.
 device-simulator-mcp install-mcp --client cursor --scope project --apply
@@ -69,11 +69,11 @@ Use `--config-file PATH` to target a non-default configuration file or
 path. JSON/JSONC comments and Codex TOML comments are preserved. Restart the AI
 client after applying the configuration. This command registers the stdio MCP
 server; it does not install lifecycle hooks.
-The optional `--ios-runner-transport` (`xcode` or `iproxy`) and
+The optional `--ios-runner-transport` (`usb`, `xcode` or
+`iproxy`) and
 `--ios-runner-signing-mode` (`automatic` or `local`) flags configure the matching
 MCP environment variables. They are iOS-only; when omitted, existing values are
-preserved. Local signing still requires `IOS_DEVICE_TEAM_ID` to be configured
-separately. The installer does not persist a device UDID or team ID: select a
+preserved. A prepared iPhone needs none of them. The installer does not persist a device UDID or team ID: select a
 physical iPhone explicitly with `device_select`.
 
 ## MCP Configuration
@@ -236,69 +236,62 @@ retried. A backend submission is not acknowledgement of application rendering.
 Physical iPhones are discovered but never selected automatically; choose one
 with `device_select` or a per-call `device_id`. The default remains unselected
 unless a target is configured. `devicectl` provides device readiness, screenshots
-and orientation. Without `IOS_WDA_URL`, `device_start` builds, signs, installs,
-and runs this project's XCTest UI runner. `IOS_RUNNER_TRANSPORT` selects:
+and orientation. Without `IOS_WDA_URL`, `device_start` installs and runs this
+project's XCTest UI runner over the USB cable. It needs macOS, Xcode and a
+paired, unlocked iPhone with Developer Mode on.
 
-- `xcode` (default): only Xcode, no `iproxy` installation or device TCP listener.
-  One XCTest stays open, exchanging bounded JSON files through `devicectl`
-  app-container transfers. This is slower than a socket; use standalone
-  `device_tap`, `device_swipe`, `device_type`, and
-  `device_inspect`. Input/AX `device_step` requests are rejected before input
-  because they cannot meet the 20-second step deadline. Capture-only steps work.
-- `iproxy`: a persistent XCTest session over USB. The runner and local forwarder
-  listen only on loopback, never Wi-Fi. Supports input/AX steps.
+#### Prepare an iPhone once
 
-```json
-{
-  "DEVICE_PLATFORM": "ios",
-  "DEVICE_IOS_TARGET": "device",
-  "IOS_DEVICE_UDID": "<connected iPhone UDID>",
-  "IOS_DEVICE_TEAM_ID": "<10-character Apple Developer Team ID>"
-}
-```
-
-For the optional persistent transport:
+Apple requires the runner to be signed. Do it once per iPhone, in a terminal on
+the Mac desktop:
 
 ```bash
-brew install libusbmuxd
-iproxy --version
+device-simulator-mcp prepare-ios-runner
 ```
 
-Set `IOS_RUNNER_TRANSPORT=iproxy` in the MCP environment to select it.
-`IOS_IPROXY_BINARY` can specify a non-default executable path. No automatic
-fallback/retry occurs after an input failure. Both transports need Xcode.
-The first `device_start`
-requires a paired, unlocked iPhone with Developer Mode enabled and approval of
-the signing certificate on the phone. For an enrolled Apple Developer Program
-team, Xcode automatic signing uses the supplied Team ID. If profiles do not
-already exist, explicitly set `IOS_RUNNER_ALLOW_PROVISIONING_UPDATES=true` to
-permit Xcode to contact Apple, create/update provisioning profiles, and register
-the selected device with the team. This is disabled by default; no
-certificate/private key is exported.
-
-For an Apple Personal Team, use Xcode-managed local profiles instead of
-Developer Portal provisioning:
+This lists the development teams in Xcode, the connected iPhones and the exact
+command to run, for example:
 
 ```bash
-device-simulator-mcp prepare-ios-runner --team-id YOUR_TEAM_ID
+device-simulator-mcp prepare-ios-runner --team-id YOUR_TEAM_ID --device UDID
 ```
 
-Open the printed project in Xcode, select the connected iPhone as the
-destination, and choose **Product > Build For > Testing**. Do not choose
-**Product > Test**: the XCTest server intentionally remains running during its
-test. Set `IOS_RUNNER_SIGNING_MODE=local` in the MCP environment and restart the
-MCP. Before startup, the runner validates unexpired local profiles matching the
-team, selected device, app bundle ID, and XCTest runner bundle ID. Xcode then
-uses automatic signing with those existing Xcode-managed profiles; the MCP does
-not pass provisioning-update or device-registration flags. If the profiles are
-missing or invalid, startup fails instead of requesting their creation. The
-prepared project is kept under the user's Application Support directory and is
-not overwritten by a later prepare command. Personal Team profiles expire after
-seven days, so repeat the Xcode build-for-testing step when profiles expire.
-Apple documents Personal Team limits of 10 App IDs and 3 devices.
+It builds, signs and starts the runner once. The signed build is kept in
+`~/Library/Application Support/device-simulator-mcp/ios-runner/builds`, so later
+`device_start` calls need no team ID, keychain or open Xcode, even over SSH.
+
+- If Xcode has no profile yet, add `--allow-provisioning-updates`. Xcode then
+  contacts Apple and registers the runner and the iPhone with that team. It
+  never happens without this option.
+- With an Apple Personal Team, the iPhone may ask you to trust the developer
+  under Settings > General > VPN & Device Management. These profiles expire
+  after seven days: run the same command again. Apple limits Personal Teams to
+  10 App IDs and 3 devices.
+- A new Xcode version or a changed runner is rebuilt on the next start with the
+  same team, which needs the keychain again.
+
+Optional environment settings:
+
+- `IOS_DEVICE_TEAM_ID`: selects the team when several are prepared, or builds on
+  `device_start` without the command above.
+  `IOS_RUNNER_ALLOW_PROVISIONING_UPDATES=true` is the equivalent of the option.
+- `IOS_RUNNER_SIGNING_MODE=local`: before building, require existing matching
+  profiles.
+- `IOS_RUNNER_CACHE_DIR`: another directory for the signed builds.
+- `IOS_RUNNER_TRANSPORT`: `usb` (default) uses the USB service built into macOS.
+  `iproxy` uses that tool from `libusbmuxd` (`IOS_IPROXY_BINARY` sets its path).
+  `xcode` exchanges files through `devicectl` without a cable; it is much slower
+  and rejects input and accessibility in `device_step`.
+
+The runner listens only on the iPhone's loopback interface, never on Wi-Fi. No
+transport falls back or retries after an input failure. Only one session can
+control an iPhone at a time; a second one is refused instead of replacing it.
 
 `device_start` accepts an optional `app_bundle_id` when using the
-XCTest runner; without it, the runner starts against SpringBoard. Starting the
+XCTest runner; without it, the runner starts against SpringBoard. The app is
+relaunched unless `keep_app_state` is true, which keeps its current screen. A
+failed command, such as typing without a focused field, returns an error and
+keeps the session. Starting the
 runner installs its test app on the phone. `device_stop` stops only MCP-owned
 XCTest and USB-forwarding processes; it does not power off the phone or stop
 other apps. A configured
@@ -306,14 +299,8 @@ other apps. A configured
 path instead. `device_capabilities` reports configured support, not whether the
 runner has been built or the phone is ready.
 
-The Xcode-only runner is validated on an isolated iOS Simulator for launch,
-tap, typing with focus preserved, accessibility readback, swipe, and stop. The
-Simulator test accesses its local container rather than running physical-device
-file transfers. The physical iPhone runner has also been validated with an
-Xcode-managed Personal Team profile, including startup, USB forwarding, visual
-verification, tap/text input, accessibility readback, and stop; see
-[`docs/features/physical-ios-device.md`](docs/features/physical-ios-device.md).
-Physical use still requires a paired device and an active development profile.
+See [`docs/features/physical-ios-device.md`](docs/features/physical-ios-device.md)
+for decisions and validation status.
 
 ### Persistent iOS backend (opt-in)
 
