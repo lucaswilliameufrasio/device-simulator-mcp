@@ -8,3 +8,7 @@
 - Do not use shell interpolation for user-provided tool arguments.
 - Run Rust checks and `pnpm --dir docs-site build` before handoff.
 - Keep release installers and device flows validated before publishing changes.
+
+## Business rules
+
+- **Find the existing rule first:** before creating a function, validation or calculation that implements a business rule, load the `lean-implementation` skill (`lucaswilliameufrasio/agent-skills`). Do not load it for routine edits (text, renames, an isolated test).
