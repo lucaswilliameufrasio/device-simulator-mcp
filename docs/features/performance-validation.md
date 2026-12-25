@@ -64,8 +64,7 @@ choice, 2026-10-07; pinned `serve-sim@0.1.47` `FrameCapture.swift` and README.
 
 **Source:** ai-memory
 `ursoc/device-simulator-mcp/plans/persistent-device-performance.md`.
-Recorded while Arandu was unavailable; mirrored on 2026-10-06 to Arandu page
-`01a10f82-5903-7a21-bd7c-9bcd97200961`.
+Mirrored on 2026-10-06 to a private knowledge base.
 
 ## Live iOS backend validation — 2026-10-06
 
